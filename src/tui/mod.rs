@@ -4,6 +4,7 @@
 //! Launched with `-r` / `--ratatui`.
 
 mod app;
+mod changes;
 mod clipboard;
 mod draw;
 mod editor;

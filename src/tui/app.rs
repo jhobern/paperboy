@@ -333,6 +333,7 @@ impl EnvPopupState {
 
 /// A newly loaded environment whose name collides with one already in the
 /// Global Environments list — the user is asked how to resolve it.
+#[derive(Clone, PartialEq)]
 pub(crate) struct EnvCollision {
     /// The environment freshly parsed from the file/git content — not yet
     /// added to `global_envs`; this popup decides how (or whether) to add it.
@@ -501,7 +502,9 @@ macro_rules! take_overlay {
 pub(crate) use take_overlay;
 
 pub(crate) enum Overlay {
-    /// Top-level File menu: "(L)oad" / "(S)ave" / "(I)mport", each opening its
+    ChangesMenu(usize),
+    Changes(Box<super::changes::ChangesView>),
+    /// Top-level File menu: Load / Save / Import / View changes, each opening its
     /// own grouped submenu (see `FileLoadMenu` / `FileSaveMenu` /
     /// `FileImportMenu`) — replaces the old flat 12-item list that had grown
     /// hard to scan.
@@ -777,6 +780,8 @@ pub(crate) enum ConfirmAction {
     /// values. Holds the env id. Raised by `Ctrl+R` in the entries popup only
     /// when the env has unsaved changes.
     RevertEnv(u64),
+    RefreshEnvVar(u64, usize),
+    ReloadEnvironment(Box<EnvCollision>),
     /// Discard every in-memory edit to a workspace collection file, restoring
     /// it from disk. Holds `(tab index, file path)`. Raised by a right-click on
     /// an edited file row in the workspace tree (and by the GUI's context
@@ -992,16 +997,17 @@ pub(crate) struct MouseHit {
 /// concatenates them in reading order (see
 /// `input::concatenated_selection_text`, which iterates the two panels in
 /// this order directly).
-/// The 3 top-level File menu items: "(L)oad", "(S)ave" and "(I)mport".
+/// The top-level File menu: Load, Save, Import and View changes.
 ///
 /// Import is here rather than buried under Load ▸ Workspace ▸ From Postman
 /// because it is what someone arriving from Postman comes looking for, and
 /// they will not find it by first deciding that what they want is a workspace.
-pub(crate) fn file_menu_items(s: &Strings) -> [&'static str; 3] {
+pub(crate) fn file_menu_items(s: &Strings) -> [&'static str; 4] {
     [
         s.file_menu_item_load,
         s.file_menu_item_save,
         s.file_menu_item_import,
+        s.changes_menu,
     ]
 }
 
@@ -2253,6 +2259,7 @@ impl TuiApp {
                     // queued for background resolution, exactly as if it had
                     // been typed into a freshly-loaded `.vars` file.
                     pending_secret = var.set_user_value_secrecy(text, keep_secret, vi);
+                    env.refresh_change_flags();
                 }
                 // Rebuild every request preview that might use this environment
                 // (linked or active-global) so the new value flows in.
@@ -2468,6 +2475,7 @@ impl TuiApp {
                 Some(existing) => *existing = var,
                 None => env.vars.push(var),
             }
+            env.refresh_change_flags();
         }
         for col in &mut self.collections {
             col.invalidate_request_json();
@@ -2493,7 +2501,7 @@ impl TuiApp {
         self.global_envs
             .iter()
             .find(|e| e.id == env_id)
-            .map(|e| e.vars.iter().filter(|v| v.user_added || v.modified).count())
+            .map(Environment::changed_var_count)
             .unwrap_or(0)
     }
 
@@ -2515,9 +2523,7 @@ impl TuiApp {
     }
 
     pub(crate) fn has_unsaved_secret_changes(&self) -> bool {
-        self.global_envs
-            .iter()
-            .any(|e| e.vars.iter().any(|v| v.is_secret_source() && v.modified))
+        self.session.has_temporary_secret_edits()
     }
 
     /// Clear a collection's "new" (user-added) and "modified" request
@@ -2528,17 +2534,11 @@ impl TuiApp {
         self.collections[ci].mark_saved();
     }
 
-    /// Clear a Global Environment's "new"/"modified" var markers and reset
-    /// each var's `original_value` to the just-saved value — called whenever
-    /// its `.vars` file is (re)written to disk, whether by a local Save or a
-    /// git push. A no-op if `env_id` doesn't match any Global Environment.
+    /// Saving writes source text, not temporary secrets. Advance only that
+    /// baseline and retain runtime overrides and their reset targets.
     fn mark_env_saved(&mut self, env_id: u64) {
         if let Some(env) = self.global_envs.iter_mut().find(|e| e.id == env_id) {
-            for v in &mut env.vars {
-                v.user_added = false;
-                v.modified = false;
-                v.original_value = v.value.clone();
-            }
+            env.mark_saved();
         }
     }
 
@@ -2552,22 +2552,18 @@ impl TuiApp {
         self.collections.get_mut(ci)?.revert_request(ei)
     }
 
-    /// Discard a Global Environment's unsaved edits, restoring the last-saved
-    /// disk values (#19): every modified var goes back to its `original_value`
-    /// and every user-added var (not in the file) is dropped. Returns the env's
-    /// name on success, or `None` when there's nothing to revert (unknown id,
-    /// no file, or no changes).
+    /// Restore the complete source baseline and revert temporary secrets.
+    /// Provider references restored by this operation resolve asynchronously.
     pub(crate) fn revert_env_to_saved(&mut self, env_id: u64) -> Option<String> {
         let env = self.global_envs.iter_mut().find(|e| e.id == env_id)?;
-        if env.path.is_none() || !env.vars.iter().any(|v| v.user_added || v.modified) {
+        if env.source_baseline().is_none() || !env.has_local_changes() {
             return None;
         }
-        env.vars.retain(|v| !v.user_added);
-        for v in &mut env.vars {
-            v.value = v.original_value.clone();
-            v.modified = false;
-        }
+        let pending = env.revert_all();
         let name = env.name.clone();
+        if !pending.is_empty() {
+            self.pending_env.push(spawn_resolution(env_id, pending));
+        }
         for col in &mut self.collections {
             col.invalidate_request_json();
         }
@@ -3253,6 +3249,7 @@ impl TuiApp {
             };
             let mut clone = entry;
             clone.title = crate::collection::unique_entry_title(&col.entries, &clone.title);
+            clone.uid = 0;
             clone.user_added = true;
             clone.modified = true;
             // A copy has never been sent; the original's response isn't its own.
@@ -3287,6 +3284,7 @@ impl TuiApp {
             }
         };
         let mut appended = entry.clone();
+        appended.uid = 0;
         appended.user_added = true;
         appended.modified = true;
         dest_entries.push(appended);
@@ -3347,6 +3345,7 @@ impl TuiApp {
             self.pending_workspace_request = Some(entry);
             return;
         };
+        entry.uid = 0;
         entry.user_added = true;
         entry.modified = true;
         col.entries.push(entry);
@@ -3817,6 +3816,18 @@ impl TuiApp {
             crate::environment::is_same_source(e, env.path.as_deref(), env.git_origin.as_ref())
         }) {
             let existing_id = existing.id;
+            if existing.has_local_changes() {
+                self.overlay = Some(Overlay::Confirm {
+                    action: ConfirmAction::ReloadEnvironment(Box::new(EnvCollision {
+                        new_env: env,
+                        pending,
+                        existing_id,
+                        sel: 0,
+                    })),
+                    sel: 1,
+                });
+                return None;
+            }
             self.replace_environment_in_place(existing_id, env, pending);
             self.status = Some(Status::Loaded);
             return Some(existing_id);
@@ -3988,29 +3999,47 @@ impl TuiApp {
 
     /// Re-attempt resolving the currently-selected variable (env var /
     /// 1Password / SSM) in the open environment-entries popup that previously
-    /// failed to load, without requiring a full environment reload. A no-op
-    /// if no popup is open, or the selected variable didn't fail.
+    /// succeeded or failed, without requiring a full environment reload.
+    /// Confirm only when it would replace a temporary secret edit.
     pub(crate) fn reload_selected_env_var(&mut self) {
         let Some(Overlay::EnvPopup(popup)) = &self.overlay else {
             return;
         };
         let (env_id, vi) = (popup.env_id, popup.idx);
+        if let Some(env_id) = env_id {
+            if self
+                .global_envs
+                .iter()
+                .find(|e| e.id == env_id)
+                .and_then(|e| e.vars.get(vi))
+                .is_some_and(EnvVar::has_runtime_override)
+            {
+                self.overlay = Some(Overlay::Confirm {
+                    action: ConfirmAction::RefreshEnvVar(env_id, vi),
+                    sel: 1,
+                });
+                return;
+            }
+            self.refresh_env_var(env_id, vi);
+        }
+    }
+
+    pub(crate) fn refresh_env_var(&mut self, env_id: u64, vi: usize) {
         let mut pending_secret = None;
         let mut key = None;
-        if let Some(env) = self.global_envs.iter_mut().find(|e| Some(e.id) == env_id)
+        if let Some(env) = self.global_envs.iter_mut().find(|e| e.id == env_id)
             && let Some(var) = env.vars.get_mut(vi)
-            && var.is_failed()
+            && var.can_refresh()
         {
             key = Some(var.key.clone());
             pending_secret = var.reload(vi);
+            env.refresh_change_flags();
         }
         let Some(key) = key else { return };
         for col in &mut self.collections {
             col.invalidate_request_json();
         }
-        if let Some(secret) = pending_secret
-            && let Some(env_id) = env_id
-        {
+        if let Some(secret) = pending_secret {
             self.pending_env
                 .push(spawn_resolution(env_id, vec![secret]));
         }
@@ -5019,7 +5048,7 @@ impl TuiApp {
                 KeyCode::Esc => return self.close_git_save(),
                 KeyCode::Enter => {
                     w.sync();
-                    let payload = self.git_save_payload(&w, &s);
+                    let payload = self.git_save_payload(&mut w, &s);
                     w.flow.submit_message(payload);
                 }
                 _ => apply_edit_key(&mut w.commit_msg, key),
@@ -5038,8 +5067,8 @@ impl TuiApp {
     /// pointed at out of the app's own tabs. The assembly rules themselves
     /// (including the refusals) belong to [`crate::save_flow`].
     fn git_save_payload(
-        &self,
-        w: &GitSaveWizard,
+        &mut self,
+        w: &mut GitSaveWizard,
         s: &Strings,
     ) -> Result<Vec<crate::save_flow::SaveFile>, String> {
         match &w.flow.source {
@@ -5047,7 +5076,7 @@ impl TuiApp {
             SaveSource::Collection { ci } => {
                 let col = self
                     .collections
-                    .get(*ci)
+                    .get_mut(*ci)
                     .ok_or_else(|| s.git_save_source_gone.to_string())?;
                 w.flow.collection_payload(col, w.env.as_ref(), s)
             }
@@ -5074,8 +5103,8 @@ impl TuiApp {
         self.overlay = Some(Overlay::GitSave(w));
     }
 
-    /// After a successful push: clear the "new"/"modified" markers, exactly as
-    /// a local save does, and — for a **branch** target only — remember where
+    /// After a successful push: reconcile markers against the submitted source
+    /// and — for a **branch** target only — remember where
     /// the item now lives. A tag save clears the markers too but leaves the
     /// remembered branch origin alone: a tag is a snapshot, so later edits must
     /// keep following the branch rather than a frozen point on it.
@@ -5083,10 +5112,15 @@ impl TuiApp {
         let repin = w.flow.target_kind.repins_origin();
         match &w.flow.source {
             SaveSource::Report { report_idx } => {
-                // A report has no per-request markers; just clear its dirty
-                // flag and repin it like a collection.
                 if let Some(rt) = self.reports.get_mut(*report_idx) {
-                    rt.report.dirty = false;
+                    if let Some((_, text)) = w
+                        .flow
+                        .submitted_files
+                        .iter()
+                        .find(|(path, _)| path == w.flow.path.trim())
+                    {
+                        rt.report.mark_saved_text(text.clone());
+                    }
                     if repin {
                         rt.report.git_origin = Some(w.flow.pushed_origin());
                     }
@@ -5108,22 +5142,35 @@ impl TuiApp {
                     });
                 }
             }
-            SaveSource::Collection { ci } => {
-                let ci = *ci;
-                self.mark_collection_saved(ci);
+            SaveSource::Collection { .. } => {
+                if let Some(snapshot) = &w.flow.submitted_collection
+                    && let Some(col) = self
+                        .collections
+                        .iter_mut()
+                        .find(|c| c.id == snapshot.collection_id)
+                    && col.mark_saved_snapshot(snapshot)
+                    && repin
+                {
+                    col.git_origin = Some(w.flow.pushed_origin());
+                }
                 let env_id = w
                     .flow
                     .include_env
                     .then(|| w.env.as_ref().map(|e| e.id))
                     .flatten();
-                if let Some(env_id) = env_id {
-                    self.mark_env_saved(env_id);
+                if let Some(env_id) = env_id
+                    && let Some(env) = self.global_envs.iter_mut().find(|e| e.id == env_id)
+                    && let Some((_, text)) = w
+                        .flow
+                        .submitted_files
+                        .iter()
+                        .find(|(path, _)| path == w.flow.env_path.trim())
+                    && let Ok(sources) = crate::environment::parse_sources(text)
+                {
+                    env.mark_saved_sources(sources);
                 }
                 if repin {
                     let origin = w.flow.pushed_origin();
-                    if let Some(col) = self.collections.get_mut(ci) {
-                        col.git_origin = Some(origin.clone());
-                    }
                     // The environment went up in the same commit, so it is
                     // reachable at its own path on the same branch.
                     if let Some(env_id) = env_id

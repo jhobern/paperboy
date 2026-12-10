@@ -2599,7 +2599,7 @@ impl TuiApp {
                 _ => return false, // not an ENVS loop
             }
         };
-        let choices: Vec<String> = self.global_envs.iter().map(|e| e.name.clone()).collect();
+        let choices = self.report_environment_names();
         let snapshots = self.discover_report_snapshots(idx);
         // The `SHOW` checklist offers what the loop *body* reports, so it needs
         // the bound collection to ask each reported request what it emits.
@@ -4402,7 +4402,7 @@ impl TuiApp {
     }
 
     /// Enter on a directive whose answers are a closed list: the output formats
-    /// PaperTrail can write, or the environments actually loaded.
+    /// PaperTrail can write, or the environments available to the report.
     fn open_setting_value_menu(
         &mut self,
         idx: usize,
@@ -4415,11 +4415,11 @@ impl TuiApp {
                 .iter()
                 .map(|e| e.to_string())
                 .collect(),
-            _ => self.global_envs.iter().map(|e| e.name.clone()).collect(),
+            _ => self.report_environment_names(),
         };
         if options.is_empty() {
             // Only reachable for environments: there is nothing to choose from
-            // until one is loaded. `e` still types a name by hand, which is the
+            // until one is loaded or discovered. `e` still types a name by hand, which is the
             // right answer for an environment that lives on another machine.
             self.status = Some(Status::ReportSettingNoChoices);
             return;

@@ -45,6 +45,7 @@ impl RowFacts {
                 !v.trim().is_empty()
                     && v != super::compare::MATCH
                     && v != super::compare::WAITING_BASELINE
+                    && v != super::compare::FAILED
             }),
             verdict: cell(super::compare::CORRECT_COLUMN).and_then(|v| match v {
                 v if v == Verdict::Correct.as_str() => Some(Verdict::Correct),

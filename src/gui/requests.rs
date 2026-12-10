@@ -88,12 +88,22 @@ fn paint_run_marker(ui: &mut egui::Ui, status: RunStatus, theme: &GuiTheme) {
 /// right-hand gutter as the run marker (and to its left, so the run result
 /// keeps the outermost, most-scannable position), and is silent for a request
 /// that matches what is on disk.
-fn edited_marker(ui: &mut egui::Ui, entry: &HurlEntry, theme: &GuiTheme, tip: &str) {
+fn edited_marker(
+    ui: &mut egui::Ui,
+    entry: &HurlEntry,
+    theme: &GuiTheme,
+    tip: &str,
+) -> Option<egui::Response> {
     if !(entry.user_added || entry.modified) {
-        return;
+        return None;
     }
-    ui.colored_label(theme.pending, super::icons::EDITED)
-        .on_hover_text(tip);
+    Some(
+        ui.add(
+            egui::Button::new(RichText::new(super::icons::EDITED).color(theme.pending))
+                .frame(false),
+        )
+        .on_hover_text(tip),
+    )
 }
 
 /// A folder node of the request tree: its children in the order the file lists
@@ -207,6 +217,7 @@ fn insert(node: &mut Node, folders: &[String], i: usize) {
 /// the session afterwards.
 #[derive(Default)]
 struct Actions {
+    changes: Option<usize>,
     select: Option<usize>,
     run: Option<usize>,
     rename: Option<usize>,
@@ -234,12 +245,12 @@ struct ReqDrag(usize);
 /// rename, delete and edited-marker label as separate arguments, and
 /// duplicate would have made a fifth.
 struct RowLabels<'a> {
+    changes: &'a str,
     untitled: &'a str,
     run: &'a str,
     rename: &'a str,
     duplicate: &'a str,
     delete: &'a str,
-    edited: &'a str,
     /// The Revert item's label, or `None` for a collection with no file on
     /// disk yet — there is no saved version to go back to, so the item would
     /// be an offer nothing can honour.
@@ -349,6 +360,7 @@ fn render_entry_row(
         // silently renumber everything after them the moment one appears or
         // disappears — which egui then flags with a red id-clash outline. A
         // stable per-row salt keeps the row's ids tied to the row itself.
+        let mut pencil = None;
         let row = clickable_row(ui, ("req_row", i), |ui| {
             ui.horizontal(|ui| {
                 super::widgets::method_badge(ui, theme, &entry.method);
@@ -368,7 +380,7 @@ fn render_entry_row(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(SCROLLBAR_GUTTER);
                     paint_run_marker(ui, run_status, theme);
-                    edited_marker(ui, entry, theme, labels.edited);
+                    pencil = edited_marker(ui, entry, theme, labels.changes);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         super::widgets::selectable_row(ui, is_sel, text)
                     })
@@ -378,7 +390,17 @@ fn render_entry_row(
             })
             .inner
         });
-        if row.clicked() {
+        // The full-row hit target overlaps its children. Route its pencil
+        // region explicitly, whether egui gives the click to child or row.
+        if pencil.is_some_and(|p| {
+            p.clicked()
+                || (row.clicked()
+                    && row
+                        .interact_pointer_pos()
+                        .is_some_and(|pos| p.rect.contains(pos)))
+        }) {
+            actions.changes = Some(i);
+        } else if row.clicked() {
             actions.select = Some(i);
         }
         // A keyboard move can select a row that is scrolled out of sight (a
@@ -399,6 +421,10 @@ fn render_entry_row(
             actions.run = Some(i);
         }
         row.context_menu(|ui| {
+            if ui.button(labels.changes).clicked() {
+                actions.changes = Some(i);
+                ui.close();
+            }
             if ui.button(labels.run).clicked() {
                 actions.run = Some(i);
                 ui.close();
@@ -535,7 +561,6 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
         lbl_rename,
         lbl_duplicate,
         lbl_delete,
-        lbl_edited,
     ) = (
         s.gui_run_all,
         s.gui_run_all_tooltip,
@@ -547,7 +572,6 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
         s.gui_rename_ellipsis,
         s.gui_duplicate,
         s.gui_delete,
-        s.gui_edited_request,
     );
     let lbl_revert = s.gui_ws_revert_request;
     let (lbl_import, lbl_import_file, lbl_import_account, tip_import_file, tip_import_account) = (
@@ -684,12 +708,12 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
             let tree = build_tree(entries, sort);
             let labels = RowLabels {
+                changes: app.strings.changes_view,
                 untitled: lbl_untitled,
                 run: lbl_run,
                 rename: lbl_rename,
                 duplicate: lbl_duplicate,
                 delete: lbl_delete,
-                edited: lbl_edited,
                 revert: on_disk.then_some(lbl_revert),
             };
             // A filtered list is flat and folder-blind (see
@@ -753,6 +777,10 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// context-menu click can be exercised directly in tests without having to
 /// drive an actual right-click through egui.
 fn apply_actions(app: &mut GuiApp, ci: usize, actions: Actions) {
+    if let Some(i) = actions.changes {
+        app.open_request_changes(ci, i);
+        return;
+    }
     if let Some(i) = actions.select {
         let col = &mut app.session.collections[ci];
         col.selected_entry = i;
@@ -774,6 +802,7 @@ fn apply_actions(app: &mut GuiApp, ci: usize, actions: Actions) {
             // by name), so two entries sharing one would make the name
             // ambiguous for both — the copy needs one of its own.
             clone.title = crate::collection::unique_entry_title(&col.entries, &clone.title);
+            clone.uid = 0;
             clone.user_added = true;
             clone.modified = true;
             // A copy has never been sent, so carrying the original's response
@@ -948,6 +977,7 @@ enum WsAction {
 /// path to the same place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReqEdit {
+    Changes,
     Rename,
     Duplicate,
     Delete,
@@ -1502,7 +1532,6 @@ fn workspace_ui(app: &mut GuiApp, ui: &mut egui::Ui, ci: usize) {
     }
     let selected_entry = app.session.collections[ci].selected_entry;
     let loaded_path = app.session.collections[ci].path.clone();
-    let lbl_edited = app.strings.gui_edited_request;
     let lbl_edited_col = app.strings.gui_edited_collection;
     let report_path = app
         .report_editor
@@ -1706,6 +1735,7 @@ fn workspace_ui(app: &mut GuiApp, ui: &mut egui::Ui, ci: usize) {
                         // only appears for the loaded collection, so without it
                         // every row's ids shift the moment the tab changes which
                         // file it holds (see `render_node`).
+                        let mut pencil = None;
                         let resp = clickable_row(ui, ("ws_req", collection, idx), |ui| {
                             ui.horizontal(|ui| {
                                 ui.add_space(*depth as f32 * WS_INDENT);
@@ -1725,8 +1755,16 @@ fn workspace_ui(app: &mut GuiApp, ui: &mut egui::Ui, ci: usize) {
                                         ui.add_space(SCROLLBAR_GUTTER);
                                         paint_run_marker(ui, marker, &theme);
                                         if edited {
-                                            ui.colored_label(theme.pending, super::icons::EDITED)
-                                                .on_hover_text(lbl_edited);
+                                            pencil = Some(
+                                                ui.add(
+                                                    egui::Button::new(
+                                                        RichText::new(super::icons::EDITED)
+                                                            .color(theme.pending),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text(app.strings.changes_view),
+                                            );
                                         }
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),
@@ -1739,7 +1777,22 @@ fn workspace_ui(app: &mut GuiApp, ui: &mut egui::Ui, ci: usize) {
                             })
                             .inner
                         });
-                        if resp.clicked() {
+                        let view_changes = pencil.is_some_and(|p| {
+                            p.clicked()
+                                || (resp.clicked()
+                                    && resp
+                                        .interact_pointer_pos()
+                                        .is_some_and(|pos| p.rect.contains(pos)))
+                        });
+                        if view_changes {
+                            actions.push(WsAction::RequestAction {
+                                collection: collection.clone(),
+                                idx: *idx,
+                                loaded: *loaded,
+                                kind: ReqEdit::Changes,
+                            });
+                        }
+                        if resp.clicked() && !view_changes {
                             actions.push(WsAction::SelectRequest {
                                 collection: collection.clone(),
                                 idx: *idx,
@@ -1776,6 +1829,14 @@ fn workspace_ui(app: &mut GuiApp, ui: &mut egui::Ui, ci: usize) {
                             s_new,
                             &mut actions,
                             |ui| {
+                                if ui.button(app.strings.changes_view).clicked() {
+                                    return Some(WsAction::RequestAction {
+                                        collection: collection.clone(),
+                                        idx: *idx,
+                                        loaded: *loaded,
+                                        kind: ReqEdit::Changes,
+                                    });
+                                }
                                 // The plain request list's row menu, so a
                                 // workspace request is Run/Renamed/Duplicated/
                                 // Deleted with the very same entries — and the
@@ -1869,6 +1930,7 @@ fn workspace_ui(app: &mut GuiApp, ui: &mut egui::Ui, ci: usize) {
                     }
                     WsRow::Report { path, name, depth } => {
                         let is_open = report_path.as_deref() == Some(path.as_path());
+                        let ready = app.report_ready(Some(path), None);
                         // Reports carry their own hue as well as their own
                         // glyph. Collections are the tree's default text
                         // colour, environments are `subst`; leaving reports on
@@ -1876,9 +1938,22 @@ fn workspace_ui(app: &mut GuiApp, ui: &mut egui::Ui, ci: usize) {
                         // — the icon alone was too small a difference to catch
                         // while scanning a long tree.
                         let color = if is_open { theme.accent } else { theme.pending };
-                        let text =
-                            RichText::new(format!("{} {name}", super::icons::REPORT)).color(color);
+                        let text = RichText::new(format!(
+                            "{} {name}{}",
+                            super::icons::REPORT,
+                            if ready {
+                                format!(" {}", super::icons::READY)
+                            } else {
+                                String::new()
+                            }
+                        ))
+                        .color(color);
                         let resp = ws_row(ui, *depth, is_open, text);
+                        let resp = if ready {
+                            resp.on_hover_text(app.strings.gui_ready_hint)
+                        } else {
+                            resp
+                        };
                         if resp.clicked() {
                             actions.push(WsAction::OpenReport(path.clone()));
                         }
@@ -2640,18 +2715,54 @@ fn apply_ws_action(app: &mut GuiApp, ci: usize, action: WsAction) {
             loaded,
             kind,
         } => {
+            let switches_review_file = matches!(kind, ReqEdit::Changes)
+                && app.session.collections[ci].path.as_deref() != Some(collection.as_path())
+                && app.code_edit.key.is_some();
+            if switches_review_file {
+                if app.code_edit.error.is_some()
+                    || (app.code_edit.key.is_some_and(|(_, _, hurl)| hurl)
+                        && crate::hurl::parse_hurl_error(&app.code_edit.buf).is_some())
+                {
+                    app.session.status = Some(crate::i18n::Status::Error(
+                        app.strings.gui_code_parse_error.into(),
+                    ));
+                    return;
+                }
+            }
             // Resolve the *live* index first: a not-loaded row's index points
             // into the cached title snapshot, so its file is loaded here (the
             // same load-then-act the double-click run path uses) to make the
             // index real before acting. `None` means the file couldn't be
             // loaded, or the request is gone after a re-read — acting on nothing
             // beats acting on a stale index.
+            let requested_index = idx;
             if let Some(idx) = resolve_ws_request(app, ci, &collection, idx, loaded) {
+                if matches!(kind, ReqEdit::Changes) && idx != requested_index {
+                    app.session.status =
+                        Some(crate::i18n::Status::Error(app.strings.changes_stale.into()));
+                    return;
+                }
+                if switches_review_file {
+                    let selected = app.session.collections[ci].selected_entry;
+                    if let Some(entry) = app.session.collections[ci].entries.get(selected) {
+                        app.code_edit.buf = if app.show_hurl {
+                            entry.to_hurl()
+                        } else {
+                            crate::request::build_request_json(entry)
+                        };
+                        app.code_edit.key = Some((ci, selected, app.show_hurl));
+                        app.code_edit.error = None;
+                    }
+                }
                 // Route through the plain list's own handler, so the workspace
                 // menu and the single-collection menu can never disagree about
                 // what Rename/Duplicate/Delete do (the delete-confirm
                 // preference, the unique-title copy, the rename dialog target).
                 let actions = match kind {
+                    ReqEdit::Changes => Actions {
+                        changes: Some(idx),
+                        ..Default::default()
+                    },
                     ReqEdit::Rename => Actions {
                         rename: Some(idx),
                         ..Default::default()
@@ -3717,6 +3828,75 @@ pub(crate) mod tests {
             app.session.collections[ci].structure_modified,
             "a reorder is an unsaved structural edit, the same as in a plain tab"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_changes_reopens_parked_request_and_preserves_failed_load_drafts() {
+        redirect_saved_state();
+        let dir = ws_tmp("changes-parked");
+        let one = dir.join("api/v1/one.hurl");
+        let two = dir.join("api/v1/two.hurl");
+        let mut session = crate::session::Session::default();
+        session.collections.clear();
+        let ci = session.open_workspace(dir.clone());
+        session.active_tab = ci;
+        assert!(session.load_workspace_file(ci, one.clone()));
+        session.collections[ci].entries[1].url = "https://example.test/parked".into();
+        session.collections[ci].entries[1].mark_edited();
+        assert!(session.load_workspace_file(ci, two.clone()));
+        let mut app = GuiApp::for_test(session);
+        app.show_hurl = true;
+        app.code_edit.key = Some((ci, 0, true));
+        app.code_edit.buf = app.session.collections[ci].entries[0].to_hurl();
+        apply_ws_action(
+            &mut app,
+            ci,
+            WsAction::RequestAction {
+                collection: one.clone(),
+                idx: 1,
+                loaded: false,
+                kind: ReqEdit::Changes,
+            },
+        );
+        assert_eq!(app.session.collections[ci].path, Some(one.clone()));
+        let Some(Dialog::Changes(state)) = app.dialog.take() else {
+            panic!("review is open")
+        };
+        assert!(state.review.current.contains("https://example.test/parked"));
+        assert!(!state.review.baseline.as_ref().unwrap().contains("parked"));
+
+        app.code_edit.buf = "invalid draft".into();
+        app.code_edit.error = Some("parse error".into());
+        let draft = app.code_edit.clone();
+        apply_ws_action(
+            &mut app,
+            ci,
+            WsAction::RequestAction {
+                collection: two,
+                idx: 0,
+                loaded: false,
+                kind: ReqEdit::Changes,
+            },
+        );
+        assert!(app.code_edit == draft);
+        assert_eq!(app.session.collections[ci].path, Some(one.clone()));
+
+        app.code_edit.buf = "# keep formatting\nGET https://example.test/draft\n".into();
+        app.code_edit.error = None;
+        let draft = app.code_edit.clone();
+        apply_ws_action(
+            &mut app,
+            ci,
+            WsAction::RequestAction {
+                collection: dir.join("missing.hurl"),
+                idx: 0,
+                loaded: false,
+                kind: ReqEdit::Changes,
+            },
+        );
+        assert!(app.code_edit == draft);
+        assert_eq!(app.session.collections[ci].path, Some(one));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

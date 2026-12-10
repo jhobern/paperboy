@@ -530,6 +530,11 @@ pub struct Collection {
     /// expect. Cleared for a file when it is written to disk
     /// ([`Self::mark_saved`]).
     ///
+    /// A remote save completing while a file is parked can leave clean entries
+    /// cached here too: reopening must retain that saved source rather than
+    /// reread the older local file. Dirty state comes from the entries and
+    /// `workspace_structure_modified`, not merely membership in this map.
+    ///
     /// Runtime-only. A workspace tab's entries are never a trusted snapshot
     /// across a restart (see [`crate::persistence`]), so neither are these.
     pub workspace_pending: HashMap<PathBuf, Vec<HurlEntry>>,
@@ -594,6 +599,15 @@ static NEXT_COLLECTION_ID: AtomicU64 = AtomicU64::new(1);
 /// "never stamped", and is shared across every collection so two tabs can never
 /// hand out the same identity to different requests.
 static NEXT_ENTRY_UID: AtomicU64 = AtomicU64::new(1);
+
+/// The request identities, order, and source actually handed to a save worker.
+/// Runtime identity and local path prevent a late completion affecting a
+/// replacement tab or another file opened in the same workspace tab.
+pub(crate) struct CollectionSaveSnapshot {
+    pub(crate) collection_id: u64,
+    path: Option<PathBuf>,
+    entries: Vec<(u64, String)>,
+}
 
 /// A process-unique id for a new collection.
 pub fn next_collection_id() -> u64 {
@@ -1257,8 +1271,8 @@ impl Collection {
     /// already restamped them: this puts back what the snapshot recorded.
     pub fn adopt_restored_entries(&mut self, baselines: Vec<Option<String>>) {
         for (e, baseline) in self.entries.iter_mut().zip(baselines) {
-            if let Some(baseline) = baseline {
-                e.baseline = Some(baseline);
+            e.baseline = baseline;
+            if e.baseline.is_some() {
                 e.mark_edited();
             }
         }
@@ -1300,6 +1314,9 @@ impl Collection {
         }
         let texts: Vec<String> = disk.iter().map(|e| e.to_hurl()).collect();
         for (i, e) in self.entries.iter_mut().enumerate() {
+            if e.baseline.is_none() || e.user_added {
+                continue;
+            }
             let recognised = e
                 .baseline
                 .as_ref()
@@ -1455,8 +1472,9 @@ impl Collection {
     /// and then switched away from (so it lives in `workspace_pending`). Drives
     /// the "edited" pencil in the workspace tree.
     pub fn workspace_file_edited(&self, path: &std::path::Path) -> bool {
-        if self.workspace_pending.contains_key(path) {
-            return true;
+        if let Some(entries) = self.workspace_pending.get(path) {
+            return self.workspace_structure_modified.contains(path)
+                || entries.iter().any(|e| e.user_added || e.modified);
         }
         self.path.as_deref() == Some(path) && self.has_unsaved_edits()
     }
@@ -1472,7 +1490,9 @@ impl Collection {
         if self.path.as_deref().is_some_and(|p| p.starts_with(prefix)) && self.has_unsaved_edits() {
             return true;
         }
-        self.workspace_pending.keys().any(|p| p.starts_with(prefix))
+        self.workspace_pending
+            .keys()
+            .any(|p| p.starts_with(prefix) && self.workspace_file_edited(p))
             || self
                 .workspace_structure_modified
                 .iter()
@@ -1745,10 +1765,9 @@ impl Collection {
         self.workspace_runs.retain(|p, _| !under(p));
     }
 
-    /// Clear this collection's "new"/"edited" request markers, and drop any
-    /// parked edits for its file — called whenever its `.hurl` is written to
-    /// disk (local Save or git push) so every save path agrees on what "saved"
-    /// means.
+    /// Record a synchronous save of the live entries and drop parked edits for
+    /// its file. Background saves use [`Self::mark_saved_snapshot`] instead so
+    /// a completion cannot clear edits made while the write was in flight.
     pub fn mark_saved(&mut self) {
         for e in &mut self.entries {
             e.user_added = false;
@@ -1761,6 +1780,93 @@ impl Collection {
             self.workspace_pending.remove(path);
             self.workspace_structure_modified.remove(path);
         }
+    }
+
+    /// Give additions and copies their own identity without adopting their
+    /// edited source as saved. Existing entries retain their baseline stamps.
+    fn ensure_unique_entry_ids(entries: &mut [HurlEntry]) {
+        let mut keepers = HashMap::new();
+        for (i, entry) in entries.iter().enumerate() {
+            if entry.uid == 0 {
+                continue;
+            }
+            let keeper = keepers.entry(entry.uid).or_insert(i);
+            if entries[*keeper].user_added && !entry.user_added {
+                *keeper = i;
+            }
+        }
+        for (i, entry) in entries.iter_mut().enumerate() {
+            if entry.uid == 0 || keepers.get(&entry.uid) != Some(&i) {
+                entry.uid = NEXT_ENTRY_UID.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn save_snapshot(&mut self) -> CollectionSaveSnapshot {
+        Self::ensure_unique_entry_ids(&mut self.entries);
+        self.refresh_structure_modified();
+        CollectionSaveSnapshot {
+            collection_id: self.id,
+            path: self.path.clone(),
+            entries: self.entries.iter().map(|e| (e.uid, e.to_hurl())).collect(),
+        }
+    }
+
+    /// Reconcile a successful asynchronous save against what was sent, not
+    /// whatever is now on screen, including edits parked after switching files.
+    /// Returns whether the snapshot belongs to the currently loaded document.
+    pub(crate) fn mark_saved_snapshot(&mut self, snapshot: &CollectionSaveSnapshot) -> bool {
+        if self.id != snapshot.collection_id {
+            return false;
+        }
+        let saved: HashMap<_, _> = snapshot
+            .entries
+            .iter()
+            .map(|(id, text)| (*id, text))
+            .collect();
+        let reconcile = |entry: &mut HurlEntry| {
+            if let Some(text) = saved.get(&entry.uid) {
+                entry.baseline = Some((*text).clone());
+                entry.user_added = false;
+                entry.mark_edited();
+            } else {
+                entry.user_added = true;
+            }
+        };
+        let baseline: Vec<_> = snapshot.entries.iter().map(|(id, _)| *id).collect();
+        if self.path != snapshot.path {
+            if let Some(path) = &snapshot.path
+                && let Some(entries) = self.workspace_pending.get_mut(path)
+            {
+                Self::ensure_unique_entry_ids(entries);
+                entries.iter_mut().for_each(reconcile);
+                let structure_modified = entries.iter().map(|e| e.uid).ne(baseline.iter().copied());
+                self.workspace_baselines.insert(path.clone(), baseline);
+                if structure_modified {
+                    self.workspace_structure_modified.insert(path.clone());
+                } else {
+                    self.workspace_structure_modified.remove(path);
+                }
+                // Retain even clean entries: the remote was written, not the
+                // local workspace file that reopening would otherwise read.
+            }
+            return false;
+        }
+        Self::ensure_unique_entry_ids(&mut self.entries);
+        self.entries.iter_mut().for_each(reconcile);
+        // Deleted entries can still be restored by undo after the save lands.
+        // They must return with the saved source baseline, not a stale one.
+        for (_, entry) in &mut self.deleted_entries {
+            reconcile(entry);
+        }
+        self.structure_baseline = baseline;
+        self.refresh_structure_modified();
+        if let Some(path) = &self.path {
+            self.workspace_pending.remove(path);
+            self.workspace_baselines.remove(path);
+            self.workspace_structure_modified.remove(path);
+        }
+        true
     }
 
     /// Write every edited file this Workspace tab is holding back to disk — the
@@ -2069,6 +2175,177 @@ impl Collection {
         // one on disk and says so.
         self.refresh_structure_modified();
         Some(idx)
+    }
+}
+
+#[cfg(test)]
+mod save_snapshot_tests {
+    use super::*;
+
+    fn entry(name: &str) -> HurlEntry {
+        HurlEntry::from_fields(
+            name,
+            "GET",
+            &format!("https://example.com/{name}"),
+            vec![],
+            "",
+        )
+    }
+
+    #[test]
+    fn async_save_snapshot_keeps_newer_request_edits_dirty() {
+        let mut col = Collection::new("c".into(), vec![entry("original")]);
+        col.entries[0].url = "https://example.com/sent".into();
+        col.entries[0].mark_edited();
+        let sent = col.entries[0].to_hurl();
+        let snapshot = col.save_snapshot();
+        col.entries[0].url = "https://example.com/newer".into();
+        col.entries[0].mark_edited();
+
+        assert!(col.mark_saved_snapshot(&snapshot));
+        assert_eq!(col.entries[0].baseline.as_deref(), Some(sent.as_str()));
+        assert!(col.entries[0].modified);
+        assert!(!col.structure_modified);
+        col.entries[0].url = "https://example.com/sent".into();
+        col.entries[0].mark_edited();
+        assert!(!col.has_unsaved_edits());
+    }
+
+    #[test]
+    fn async_save_snapshot_preserves_new_structure_and_delete_undo() {
+        let mut col = Collection::new("c".into(), vec![entry("a"), entry("b"), entry("c")]);
+        col.entries[1].url = "https://example.com/sent".into();
+        col.entries[1].mark_edited();
+        let snapshot = col.save_snapshot();
+        let sent_order = col.structure_fingerprint();
+        col.remove_entry_recording_undo(1);
+        col.move_entry(0, 1);
+        let mut added = entry("added");
+        added.user_added = true;
+        col.entries.push(added);
+
+        assert!(col.mark_saved_snapshot(&snapshot));
+        assert_eq!(col.structure_baseline, sent_order);
+        assert!(col.structure_modified);
+        assert!(col.entries[2].user_added);
+        col.entries.pop();
+        col.move_entry(0, 1);
+        col.restore_last_deleted();
+        assert!(
+            !col.has_unsaved_edits(),
+            "undo returns to the submitted list and source"
+        );
+        assert_eq!(
+            col.entries[1].baseline.as_ref(),
+            Some(&col.entries[1].to_hurl())
+        );
+    }
+
+    #[test]
+    fn async_save_snapshot_stamps_copies_without_resetting_source_baselines() {
+        let mut col = Collection::new("c".into(), vec![entry("original")]);
+        let original_uid = col.entries[0].uid;
+        let original_baseline = col.entries[0].baseline.clone();
+        let mut copy = col.entries[0].clone();
+        copy.user_added = true;
+        copy.url = "https://example.com/copy-sent".into();
+        copy.mark_edited();
+        col.entries.insert(0, copy);
+        let snapshot = col.save_snapshot();
+        assert_ne!(col.entries[0].uid, original_uid);
+        assert_eq!(col.entries[1].uid, original_uid);
+        assert_eq!(col.entries[0].baseline, original_baseline);
+        assert!(
+            col.entries[0].modified,
+            "preparing a save is not a successful save"
+        );
+
+        col.entries[0].url = "https://example.com/copy-newer".into();
+        let mut later_copy = col.entries[1].clone();
+        later_copy.uid = 0;
+        later_copy.user_added = true;
+        col.entries.push(later_copy);
+        col.mark_saved_snapshot(&snapshot);
+        assert!(
+            !col.entries[0].user_added,
+            "the submitted addition now exists remotely"
+        );
+        assert!(col.entries[0].modified);
+        assert!(!col.entries[1].modified);
+        assert!(col.entries[2].user_added, "a later copy was not submitted");
+        assert!(col.structure_modified);
+    }
+
+    #[test]
+    fn async_save_snapshot_reconciles_parked_edits_without_changing_current_file() {
+        let mut col = Collection::new("c".into(), vec![entry("a")]);
+        let path = PathBuf::from("workspace/a.hurl");
+        col.workspace_root = Some(PathBuf::from("workspace"));
+        col.path = Some(path.clone());
+        col.entries[0].url = "https://example.com/sent".into();
+        col.entries[0].mark_edited();
+        let sent = col.entries[0].to_hurl();
+        let snapshot = col.save_snapshot();
+        let mut other = Collection::new("replacement".into(), vec![entry("other")]);
+        other.path = Some(path.clone());
+        assert!(!other.mark_saved_snapshot(&snapshot));
+        assert!(!other.has_unsaved_edits());
+
+        col.entries[0].url = "https://example.com/newer".into();
+        col.park_pending_edits();
+        col.path = Some(PathBuf::from("workspace/b.hurl"));
+        col.entries = other.entries;
+        col.structure_baseline = other.structure_baseline;
+        let current_baseline = col.structure_baseline.clone();
+        assert!(!col.mark_saved_snapshot(&snapshot));
+        assert!(col.workspace_pending[&path][0].modified);
+        assert_eq!(
+            col.workspace_pending[&path][0].baseline.as_deref(),
+            Some(sent.as_str())
+        );
+        assert_eq!(col.workspace_baselines[&path], vec![snapshot.entries[0].0]);
+        assert!(!col.workspace_structure_modified.contains(&path));
+        assert_eq!(col.structure_baseline, current_baseline);
+        assert!(!col.entries[0].modified);
+        assert_eq!(col.entries[0].url, "https://example.com/other");
+    }
+
+    #[test]
+    fn async_save_snapshot_preserves_parked_reorders_and_clean_saved_sources() {
+        let mut col = Collection::new("c".into(), vec![entry("a"), entry("b")]);
+        let path = PathBuf::from("workspace/a.hurl");
+        col.workspace_root = Some(PathBuf::from("workspace"));
+        col.path = Some(path.clone());
+        col.entries[0].url = "https://example.com/sent".into();
+        col.entries[0].mark_edited();
+        let snapshot = col.save_snapshot();
+        col.move_entry(0, 1);
+        col.park_pending_edits();
+        col.path = Some(PathBuf::from("workspace/other.hurl"));
+        assert!(!col.mark_saved_snapshot(&snapshot));
+        assert!(col.workspace_structure_modified.contains(&path));
+        assert!(col.workspace_file_edited(&path));
+
+        col.workspace_pending.get_mut(&path).unwrap().swap(0, 1);
+        assert!(!col.mark_saved_snapshot(&snapshot));
+        assert!(!col.workspace_structure_modified.contains(&path));
+        assert!(!col.workspace_file_edited(&path));
+        assert!(!col.workspace_unsaved_under(&path));
+        assert_eq!(
+            col.workspace_pending[&path][0].url,
+            "https://example.com/sent"
+        );
+    }
+
+    #[test]
+    fn async_save_snapshot_keeps_restored_unsent_deletion_as_an_addition() {
+        let mut col = Collection::new("c".into(), vec![entry("a"), entry("b")]);
+        col.remove_entry_recording_undo(1);
+        let snapshot = col.save_snapshot();
+        col.restore_last_deleted();
+        col.mark_saved_snapshot(&snapshot);
+        assert!(col.entries[1].user_added);
+        assert!(col.structure_modified);
     }
 }
 

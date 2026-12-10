@@ -100,6 +100,7 @@ pub const PREVIEW: &str = p::EYE;
 /// shares the row's right-hand gutter with the pass/fail run marks and a dot
 /// there reads as "queued" (see [`ROW_SCHEDULED`]).
 pub const EDITED: &str = p::PENCIL_SIMPLE;
+pub const READY: &str = p::BELL;
 /// Stands in for a newline that was collapsed to fit a value onto one row of
 /// the report results grid. The obvious `⏎` (U+23CE) is a tofu box here — no
 /// font egui bundles carries it, and unlike the dots in [`super::widgets`]

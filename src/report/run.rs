@@ -32,8 +32,9 @@
 //! *tolerantly* against the response we already have (see [`eval_field`]): a
 //! non-match yields `None` (rendered as `PRELUDE_NO_MATCH_MARKER`) and never
 //! affects the request's real captures. The supported query subset covers the
-//! practical report cases (`status`, `header`, `body`, `jsonpath`, `regex`);
-//! richer queries are a documented follow-up.
+//! practical report cases (`status`, `header`, `body`, `jsonpath`, `regex`),
+//! including successive `jsonpath` operations on JSON-encoded strings;
+//! other Hurl filters remain unsupported.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -241,6 +242,7 @@ impl Cancel {
 /// the base variable layer (global + pinned env, resolved once), any named
 /// environments an `ENVS` loop may select, the report file's directory (for
 /// resolving relative producer paths), and the runner.
+#[derive(Clone)]
 pub struct RunContext<'a> {
     /// The *primary* collection's entries, resolved by title (see
     /// [`resolve_title`]).
@@ -253,9 +255,9 @@ pub struct RunContext<'a> {
     /// Global + pinned environment variables, already merged (pinned wins). The
     /// lowest layer of the variable precedence stack.
     pub base_vars: HashMap<String, String>,
-    /// Environments selectable by name in a `FOR … IN ENVS` loop, each a flat
-    /// `KEY → value` map. Empty when the flow has no `ENVS` loop.
-    pub named_envs: HashMap<String, HashMap<String, String>>,
+    /// Loaded values and unopened workspace environments selectable by name.
+    /// Providers for unopened files resolve only when a live run selects them.
+    pub named_envs: super::environments::Environments,
     /// Directory the report file lives in; relative producer paths (`FILES`,
     /// `FOLDERS`, `TUPLES FROM`) resolve against it (overridable via `# root:`).
     pub root: Option<PathBuf>,
@@ -586,6 +588,30 @@ pub fn run_flow_raw_selected(
     ctx: &RunContext,
     selection: Option<&RowSelection>,
 ) -> ReportResult {
+    let resolved_context;
+    let ctx = if let Some(name) = &ctx.named_envs.base_name {
+        let name = crate::environment::substitute(name, &effective_params(flow, ctx));
+        match ctx
+            .named_envs
+            .resolve(&name, ctx.runner.offline(), ctx.strings)
+        {
+            Ok(base_vars) => {
+                resolved_context = RunContext {
+                    base_vars,
+                    ..ctx.clone()
+                };
+                &resolved_context
+            }
+            Err(error) => {
+                return ReportResult {
+                    errors: vec![error],
+                    ..Default::default()
+                };
+            }
+        }
+    } else {
+        ctx
+    };
     let errors = super::validate::branch_truth_errors(flow, ctx.strings);
     if !errors.is_empty() {
         return ReportResult {
@@ -1279,6 +1305,7 @@ struct ExecState {
 
 /// The per-iteration output collected from a forked [`Exec`], reassembled in
 /// iteration order after a (possibly parallel) loop.
+#[derive(Default)]
 struct IterOut {
     rows: Vec<ReportRow>,
     unfinished_rows: Vec<ReportRow>,
@@ -2882,6 +2909,10 @@ impl<'a> Exec<'a> {
                 }
             } else if matches!(kind, BranchKind::Try { retries, .. } if *retries > 0) {
                 self.exec_inline(body, own, recovering);
+                self.plan_branch_columns(alternative);
+            } else {
+                self.plan_branch_columns(body);
+                self.plan_branch_columns(alternative);
             }
             return;
         }
@@ -2966,6 +2997,66 @@ impl<'a> Exec<'a> {
                         return;
                     }
                 }
+            }
+        }
+    }
+
+    /// Discover both arms' output without evaluating conditions, assignments,
+    /// requests or caches. The live grid needs this schema before HTTP starts.
+    fn plan_branch_columns(&mut self, nodes: &[FlowNode]) {
+        for node in nodes {
+            match node {
+                FlowNode::Report(stmt) => {
+                    let cells = match stmt {
+                        ReportStmt::Vars(vars) => vars
+                            .iter()
+                            .map(|name| (name.clone(), String::new()))
+                            .collect(),
+                        ReportStmt::VarAs { name, .. } | ReportStmt::Computed { name, .. } => {
+                            vec![(name.clone(), String::new())]
+                        }
+                        ReportStmt::Request {
+                            name,
+                            alias,
+                            show,
+                            hide,
+                            with,
+                            ..
+                        } => {
+                            let alias = alias.as_deref().unwrap_or_else(|| leaf(name));
+                            let Some(base) =
+                                resolve_qualified(self.ctx.entries, self.ctx.helpers, name)
+                            else {
+                                self.errors
+                                    .push(format!("request '{name}' could not be resolved"));
+                                self.note_column(&format!("{alias}.Error"));
+                                continue;
+                            };
+                            let fields = report_field_queries(base, with);
+                            let has_declared = !fields.is_empty();
+                            let mut cells: Vec<_> = INTRINSIC_FIELDS
+                                .iter()
+                                .map(|field| (format!("{alias}.{field}"), String::new()))
+                                .collect();
+                            for (field, query) in fields {
+                                let key = format!("{alias}.{field}");
+                                self.note_report_query(&key, &field, query.trim());
+                                cells.push((key, String::new()));
+                            }
+                            self.select_report_cells(cells, alias, has_declared, show, hide)
+                        }
+                    };
+                    for (key, _) in cells {
+                        self.note_column(&key);
+                    }
+                }
+                FlowNode::Branch {
+                    body, alternative, ..
+                } => {
+                    self.plan_branch_columns(body);
+                    self.plan_branch_columns(alternative);
+                }
+                _ => {}
             }
         }
     }
@@ -3862,13 +3953,7 @@ impl<'a> Exec<'a> {
         // Report fields: the request's own `[Reports]` block, then `WITH` fields
         // (report-level overrides on name clash). Fields are stored raw (empty
         // for a non-match); the no-match marker is applied once, at render time.
-        let mut fields: Vec<(String, String)> = base.reports.clone();
-        for w in with {
-            if let WithItem::Field { name, query, .. } = w {
-                fields.retain(|(n, _)| n != name);
-                fields.push((name.clone(), query.clone()));
-            }
-        }
+        let fields = report_field_queries(&base, with);
         for (fname, query) in fields {
             // A field query may name an intrinsic (`HttpStatus`/`Time`/…), which
             // aliases that intrinsic value under the field's column — the inline
@@ -3888,25 +3973,7 @@ impl<'a> Exec<'a> {
                 q => eval_field(q, &eo).unwrap_or_default(),
             };
             let key = format!("{alias}.{fname}");
-            // A field that aliases a timing intrinsic is still a *time*, so the
-            // comparison phase has to know. It can't tell from the column name
-            // — that is the user's, not the intrinsic's — and a renamed time
-            // differs on every single run, so without this every row of a
-            // comparison report reads as changed. See
-            // [`ReportResult::timing_columns`].
-            if TIMING_INTRINSIC_FIELDS.contains(&query) {
-                self.note_timing_column(&key);
-                if query == "Time" {
-                    self.note_duration_column(&key);
-                }
-            }
-            // A field written under a name of its own is the only trace left
-            // that this column and the comparison's `baseline.<alias>.<query>`
-            // copy measure the same thing — see
-            // [`ReportResult::column_sources`].
-            if fname != query {
-                self.note_column_source(&key, query);
-            }
+            self.note_report_query(&key, &fname, query);
             cells.push((key, value));
         }
 
@@ -3918,7 +3985,37 @@ impl<'a> Exec<'a> {
                 .map(|(key, value)| (format!("\0inspect:{key}"), value.clone()))
                 .collect::<Vec<_>>()
         });
+        let has_declared =
+            !base.reports.is_empty() || with.iter().any(|w| matches!(w, WithItem::Field { .. }));
+        let mut cells = self.select_report_cells(cells, &alias, has_declared, show, hide);
+        if let Some(inspection) = inspection {
+            cells.extend(inspection);
+        }
+        cells
+    }
 
+    fn note_report_query(&mut self, key: &str, field: &str, query: &str) {
+        // A renamed timing field is still a measurement, not a response diff.
+        if TIMING_INTRINSIC_FIELDS.contains(&query) {
+            self.note_timing_column(key);
+            if query == "Time" {
+                self.note_duration_column(key);
+            }
+        }
+        // Preserve the source so a renamed field pairs with its baseline copy.
+        if field != query {
+            self.note_column_source(key, query);
+        }
+    }
+
+    fn select_report_cells(
+        &self,
+        mut cells: Vec<(String, String)>,
+        alias: &str,
+        has_declared: bool,
+        show: &[ShowField],
+        hide: &[String],
+    ) -> Vec<(String, String)> {
         // Column selection is applied to the fully-built `cells` list.
         //
         // `has_declared`: true when this request has at least one declared field
@@ -3927,9 +4024,6 @@ impl<'a> Exec<'a> {
         // intrinsics are suppressed by default; SHOW can bring individual ones
         // back.  A bare request (no declared fields of any kind) keeps all its
         // intrinsics unchanged.
-        let has_declared =
-            !base.reports.is_empty() || with.iter().any(|w| matches!(w, WithItem::Field { .. }));
-
         if has_declared {
             // Suppress intrinsics that are not explicitly named in SHOW.  This
             // `retain` preserves the original cell order (intrinsics first) for
@@ -3974,9 +4068,6 @@ impl<'a> Exec<'a> {
             });
         }
 
-        if let Some(inspection) = inspection {
-            cells.extend(inspection);
-        }
         cells
     }
 
@@ -4239,15 +4330,23 @@ impl<'a> Exec<'a> {
             let name = &live[i];
             let mut sub = Exec::from_state(ctx, seed.clone());
             sub.path.push((node_index, i));
-            sub.target_env = ctx.named_envs.get(name).cloned();
+            match ctx
+                .named_envs
+                .resolve(name, ctx.runner.offline(), ctx.strings)
+            {
+                Ok(values) => sub.target_env = Some(values),
+                Err(error) => {
+                    sub.errors.push(error);
+                    return IterOut {
+                        errors: sub.errors,
+                        ..Default::default()
+                    };
+                }
+            }
             if !inherit {
                 sub.target = Some(name.clone());
                 sub.role = live_roles[i];
                 sub.comparison = comparison.clone();
-            }
-            if sub.target_env.is_none() {
-                sub.errors
-                    .push(format!("environment '{name}' is not loaded"));
             }
             sub.scopes.push(HashMap::new());
             sub.set_var(var, name.clone());
@@ -4705,7 +4804,8 @@ pub(crate) const INTRINSIC_FIELDS: [&str; 8] = [
 /// - `status` — the numeric HTTP status.
 /// - `header "Name"` — the first matching response header (case-insensitive).
 /// - `body` — the whole response body (as received).
-/// - `jsonpath "$.a.b[0]"` — a dotted/indexed path into a JSON body.
+/// - `jsonpath "$.a.b[0]"` — a dotted/indexed path into a JSON body; additional
+///   `jsonpath "…"` stages parse the preceding string as JSON.
 /// - `regex "pat"` — first capture group (or whole match) against the body.
 fn eval_field(query: &str, eo: &EntryOutcome) -> Option<String> {
     let query = query.trim();
@@ -4724,9 +4824,17 @@ fn eval_field(query: &str, eo: &EntryOutcome) -> Option<String> {
                 .map(|(_, v)| v.clone())
         }
         "jsonpath" => {
-            let path = string_arg(rest)?;
+            let paths = jsonpath_args(rest)?;
             let root: serde_json::Value = serde_json::from_str(&eo.raw_body).ok()?;
-            json_path_get(&root, &path).map(json_value_to_string)
+            let mut value = json_path_get(&root, &paths[0])?;
+            for path in &paths[1..] {
+                // Hurl's JSONPath filter accepts strings only. Rendering a
+                // node first would silently turn objects/scalars into valid
+                // filter inputs, unlike Hurl and unlike the response's type.
+                let root = serde_json::from_str(value.as_str()?).ok()?;
+                value = json_path_get(&root, path)?;
+            }
+            Some(json_value_to_string(value))
         }
         "regex" => {
             let pat = string_arg(rest)?;
@@ -4737,6 +4845,39 @@ fn eval_field(query: &str, eo: &EntryOutcome) -> Option<String> {
                 .map(|m| m.as_str().to_string())
         }
         _ => None,
+    }
+}
+
+fn report_field_queries(base: &HurlEntry, with: &[WithItem]) -> Vec<(String, String)> {
+    let mut fields = base.reports.clone();
+    for item in with {
+        if let WithItem::Field { name, query, .. } = item {
+            fields.retain(|(field, _)| field != name);
+            fields.push((name.clone(), query.clone()));
+        }
+    }
+    fields
+}
+
+/// Parse the entire JSONPath chain before evaluating any stage. Reuse the
+/// PaperTrail string parser so escaped quotes/backslashes are consumed once;
+/// an unknown filter or malformed suffix must not return a partial result.
+fn jsonpath_args(mut input: &str) -> Option<Vec<String>> {
+    let mut paths = Vec::new();
+    loop {
+        let (rest, path) = super::parser::string_lit(input).ok()?;
+        paths.push(path);
+        if rest.trim().is_empty() {
+            return Some(paths);
+        }
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let (kind, args) = rest.trim_start().split_once(char::is_whitespace)?;
+        if kind != "jsonpath" {
+            return None;
+        }
+        input = args;
     }
 }
 
@@ -5538,7 +5679,7 @@ mod tests {
             entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: fake,
             strings: crate::i18n::Strings::english(),
@@ -6802,7 +6943,7 @@ mod tests {
             entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: fake,
             strings: crate::i18n::Strings::english(),
@@ -8088,7 +8229,7 @@ mod tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -8147,7 +8288,7 @@ mod tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -8204,7 +8345,7 @@ mod tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -8267,7 +8408,7 @@ mod tests {
             entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &runner,
             strings: crate::i18n::Strings::english(),
@@ -8426,7 +8567,7 @@ mod tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -8503,7 +8644,7 @@ mod tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -8628,7 +8769,7 @@ mod tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -8666,6 +8807,175 @@ mod tests {
         let entries = [entry("p", &[("n", "jsonpath \"$.items[1].name\"")])];
         let res = run("REPORT REQUEST p\n", &entries, &[], &[], &fake);
         assert_eq!(res.rows[0].cells.get("p.n"), Some(&"second".to_string()));
+    }
+
+    fn jsonpath_field(query: &str, body: &str) -> Option<String> {
+        let mut outcome = DryRunner
+            .run(&entry("p", &[]), &HashMap::new())
+            .entries
+            .remove(0);
+        outcome.raw_body = body.to_string();
+        eval_field(query, &outcome)
+    }
+
+    #[test]
+    fn jsonpath_chain_decodes_each_string_stage() {
+        let inner = serde_json::json!({"overall": "Fail"}).to_string();
+        let middle = serde_json::json!({"result": inner}).to_string();
+        let body = serde_json::json!({"dfa_results": [{"result": middle}]}).to_string();
+        assert_eq!(
+            jsonpath_field(
+                r#"jsonpath "$.dfa_results[0].result" jsonpath "$.result" jsonpath "$.overall""#,
+                &body,
+            ),
+            Some("Fail".into()),
+        );
+    }
+
+    #[test]
+    fn jsonpath_chain_requires_strings_not_rendered_nodes() {
+        for node in [
+            serde_json::json!({"overall": "Fail"}),
+            serde_json::json!(["Fail"]),
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::Value::Null,
+        ] {
+            let body = serde_json::json!({"result": node}).to_string();
+            assert_eq!(
+                jsonpath_field(r#"jsonpath "$.result" jsonpath "$""#, &body),
+                None,
+                "{body}",
+            );
+            let encoded = serde_json::json!({"result": node.to_string()}).to_string();
+            assert_eq!(
+                jsonpath_field(r#"jsonpath "$.result" jsonpath "$""#, &encoded),
+                Some(node.to_string()),
+                "{encoded}",
+            );
+        }
+    }
+
+    #[test]
+    fn jsonpath_chain_missing_or_invalid_input_is_a_miss() {
+        for (query, body) in [
+            (r#"jsonpath "$" jsonpath "$""#, "not JSON"),
+            (
+                r#"jsonpath "$.result" jsonpath "$""#,
+                r#"{"result":"not JSON"}"#,
+            ),
+            (r#"jsonpath "$.missing" jsonpath "$""#, r#"{"result":"{}"}"#),
+            (
+                r#"jsonpath "$.result" jsonpath "$.missing""#,
+                r#"{"result":"{}"}"#,
+            ),
+            (r#"jsonpath "$.result" jsonpath "$.""#, r#"{"result":"{}"}"#),
+            (r#"jsonpath "$[oops]" jsonpath "$""#, "{}"),
+            (
+                r#"jsonpath "$.result" jsonpath "$.next" jsonpath "$""#,
+                r#"{"result":"{\"next\":\"broken\"}"}"#,
+            ),
+        ] {
+            assert_eq!(jsonpath_field(query, body), None, "{query}: {body}");
+        }
+    }
+
+    #[test]
+    fn jsonpath_chain_rejects_malformed_or_unsupported_suffixes() {
+        let body = r#"{"result":"{\"overall\":\"Fail\"}"}"#;
+        for query in [
+            r#"jsonpath "$.result" jsonpath"#,
+            r#"jsonpath "$.result" jsonpath "$.overall"#,
+            r#"jsonpath "$.result" jsonpath $.overall"#,
+            r#"jsonpath "$.result"jsonpath "$.overall""#,
+            r#"jsonpath "$.result" jsonpath"$.overall""#,
+            r#"jsonpath "$.result" jsonpathx "$.overall""#,
+            r#"jsonpath "$.result" regex ".*""#,
+            r#"jsonpath "$.result" jsonpath "$.overall" count"#,
+            r#"jsonpath "$.result" jsonpath "$.overall" "extra""#,
+            r#"jsonpath "$.result\""#,
+        ] {
+            assert_eq!(jsonpath_field(query, body), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn jsonpath_chain_preserves_quoted_paths_and_escapes() {
+        let inner = serde_json::json!({"overall value": "Fail"}).to_string();
+        let body = serde_json::json!({"a\"b\\c": inner}).to_string();
+        assert_eq!(
+            jsonpath_field(
+                r#" jsonpath "$['a\"b\\c']"   jsonpath "$[\"overall value\"]" "#,
+                &body,
+            ),
+            Some("Fail".into()),
+        );
+        // A backslash immediately followed by a quote needs both escapes;
+        // replacing escape sequences in separate passes would lose the slash.
+        let body = serde_json::json!({"a\\\"b": "{\"overall\":\"Fail\"}"}).to_string();
+        assert_eq!(
+            jsonpath_field(r#"jsonpath "$['a\\\"b']" jsonpath "$.overall""#, &body,),
+            Some("Fail".into()),
+        );
+    }
+
+    #[test]
+    fn jsonpath_single_stage_keeps_value_rendering() {
+        let body = r#"{"text":"Fail","object":{"overall":"Fail"},"array":[1,2],"number":42,"bool":false,"null":null}"#;
+        for (path, expected) in [
+            ("$", body),
+            ("$.text", "Fail"),
+            ("$.object", r#"{"overall":"Fail"}"#),
+            ("$.array", "[1,2]"),
+            ("$.number", "42"),
+            ("$.bool", "false"),
+            ("$.null", "null"),
+        ] {
+            assert_eq!(
+                jsonpath_field(&format!("jsonpath \"{path}\""), body).as_deref(),
+                Some(expected),
+                "{path}",
+            );
+        }
+    }
+
+    #[test]
+    fn jsonpath_chain_with_truth_detail_and_reports_uses_shared_evaluator() {
+        let query = r#"jsonpath "$.dfa_results[0].result" jsonpath "$.overall""#;
+        let entries = [entry("p", &[("FromCollection", query)])];
+        let fake = Fake::new(&[(
+            "p",
+            Canned {
+                status: 200,
+                raw_body: r#"{"dfa_results":[{"result":"{\"overall\":\"Fail\"}"}]}"#.into(),
+                captures: vec![("token".into(), "kept".into())],
+                ..Default::default()
+            },
+        )]);
+        let src = r#"
+PRELUDE_NO_MATCH_MARKER = no-match
+REPORT REQUEST p WITH
+    Overall: jsonpath "$.dfa_results[0].result" jsonpath "$.overall" TRUTH "{{ CATEGORY }}" DETAIL
+    Missing: jsonpath "$.dfa_results[0].result" jsonpath "$.absent"
+    Invalid: jsonpath "$.dfa_results[0].result" jsonpath "$.overall" regex ".*"
+END
+REPORT "{{ token }}" AS Token
+"#;
+        for (category, verdict) in [("Fail", Verdict::Correct), ("Pass", Verdict::Incorrect)] {
+            let res = run(src, &entries, &[("CATEGORY", category)], &[], &fake);
+            assert!(res.errors.is_empty(), "{:?}", res.errors);
+            assert_eq!(res.rows.len(), 1);
+            let cells = &res.rows[0].cells;
+            assert_eq!(cells["p.Overall"], "Fail");
+            assert_eq!(cells["p.FromCollection"], "Fail");
+            assert_eq!(cells["Token"], "kept");
+            assert_eq!(cells["p.Missing"], "");
+            assert_eq!(cells["p.Invalid"], "");
+            assert_eq!(res.no_match_marker, "no-match");
+            assert!(res.column_details.contains("p.Overall"));
+            assert_eq!(res.truths[&(0, "p.Overall".into())], category);
+            assert_eq!(res.verdicts[&(0, "p.Overall".into())], verdict);
+        }
     }
 
     /// The shape every key/value-list payload forces: address a field by the
@@ -8750,7 +9060,7 @@ mod tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &runner,
             strings: crate::i18n::Strings::english(),
@@ -8816,7 +9126,7 @@ mod tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(d.clone()),
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -8865,7 +9175,7 @@ mod tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(d.clone()),
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -8912,7 +9222,7 @@ mod tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(d.clone()),
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -9139,7 +9449,7 @@ mod tests {
             base_vars: [("VERDICT".to_string(), "CLEAR".to_string())]
                 .into_iter()
                 .collect(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(dir.clone()),
             runner: &Echo,
             strings: crate::i18n::Strings::english(),
@@ -9161,7 +9471,7 @@ mod tests {
             base_vars: [("VERDICT".to_string(), "REVIEW".to_string())]
                 .into_iter()
                 .collect(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(dir.clone()),
             runner: &Echo,
             strings: crate::i18n::Strings::english(),
@@ -9250,7 +9560,7 @@ mod tests {
             base_vars: [("VERDICT".to_string(), "CLEAR".to_string())]
                 .into_iter()
                 .collect(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(dir.clone()),
             runner: &Echo,
             strings: crate::i18n::Strings::english(),
@@ -9365,7 +9675,7 @@ mod tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(dir.clone()),
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -9404,7 +9714,7 @@ mod tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(std::env::temp_dir()),
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -9788,7 +10098,7 @@ mod tests {
              END\n",
         )
         .unwrap();
-        let named_envs: HashMap<String, HashMap<String, String>> =
+        let named_envs: crate::report::environments::Environments =
             [("prod", "1"), ("staging", "3")]
                 .into_iter()
                 .map(|(e, n)| {
@@ -10285,6 +10595,167 @@ mod tests {
     /// Before a single row has come back, the live summary is already laid
     /// out: every count at zero, the confusion matrix on its declared axis, and
     /// a comparison's movement at zero rather than absent.
+    #[test]
+    fn conditional_report_columns_keep_live_confusion_matrix() {
+        struct SchemaOnly;
+        impl EntryRunner for SchemaOnly {
+            fn run(&self, _: &HurlEntry, _: &HashMap<String, String>) -> RunOutput {
+                panic!("discovering branch columns must not invoke requests");
+            }
+            fn offline(&self) -> bool {
+                true
+            }
+        }
+        let flow = parse_flow(
+            r#"# labels: Low Risk = low risk, real, pass
+# labels: High Risk = high risk, fake, fail
+PARAM ENV COMPARE_ENV = "orchestrator"
+PARAM ENV BASELINE_ENV = "old"
+PARALLEL(2) FOR TARGET IN ENVS BASELINE("{{BASELINE_ENV}}") SHOW(TimeWait STATISTICS(MEAN)), COMPARISON("{{COMPARE_ENV}}")
+    PARALLEL(2) FOR CATEGORY IN ["Real", "Fake"]
+        REPORT CATEGORY AS File
+        REPORT TARGET AS Environment
+        TRY
+            IF "{{TARGET}}" == "{{COMPARE_ENV}}"
+                REPORT REQUEST proc WITH
+                    Status: HttpStatus
+                    Overall: jsonpath "$.result" jsonpath "$.overall" TRUTH "{{CATEGORY}}" DETAIL
+                    "Response Time": TimeWait STATISTICS(MEAN)
+                    Raw: Response DETAIL
+                END
+            ELSE
+                REPORT REQUEST proc WITH
+                    Status: HttpStatus
+                    Overall: jsonpath "$.dfa_overall_result" TRUTH "{{CATEGORY}}" DETAIL
+                    Breakdown: jsonpath "$.dfa_breakdown"
+                    "Response Time": TimeWait STATISTICS(MEAN)
+                    Raw: Response DETAIL
+                END
+            END
+        RECOVER RETRY(1) failure
+            RETHROW
+        END
+    END
+END
+"#,
+        )
+        .unwrap();
+        let entries = [entry("proc", &[])];
+        let fake = Fake::new(&[(
+            "proc",
+            Canned {
+                raw_body: r#"{"result":"{\"overall\":\"Fail\"}","dfa_overall_result":"Low Risk"}"#
+                    .into(),
+                ..Default::default()
+            },
+        )]);
+        let envs: [(&str, &[(&str, &str)]); 2] = [("old", &[]), ("orchestrator", &[])];
+        let ctx = ctx_over(&entries, &envs, &fake);
+        let dry = RunContext {
+            runner: &SchemaOnly,
+            ..ctx.clone()
+        };
+        let mut live = run_flow_raw(&flow, &dry);
+        assert!(live.errors.is_empty(), "{:?}", live.errors);
+        assert_eq!(live.rows.len(), 4);
+        assert_eq!(
+            live.column_order,
+            [
+                "File",
+                "Environment",
+                "proc.TimeWait",
+                "proc.Status",
+                "proc.Overall",
+                "proc.Response Time",
+                "proc.Raw",
+                "proc.Breakdown"
+            ]
+        );
+        assert!(live.timing_columns.contains("proc.Response Time"));
+        assert_eq!(live.column_sources["proc.Response Time"], "TimeWait");
+        assert!(live.rows.iter().all(|row| row.cells.len() == 2));
+        live.pending = (0..live.rows.len()).collect();
+        let projected = project_live(&live, &flow, &Default::default(), None);
+        let metrics = live_metrics(&projected, &flow).expect("conditional truth is visible");
+        let matrix = metrics.columns[0].matrix.as_ref().unwrap();
+        assert_eq!(matrix.axis, ["Low Risk", "High Risk"]);
+        assert_eq!(matrix.total(), 0);
+
+        let actual = run_flow_raw(&flow, &ctx);
+        assert!(actual.errors.is_empty(), "{:?}", actual.errors);
+        assert_eq!(
+            fake.call_count(),
+            4,
+            "only the chosen branch sends a request"
+        );
+        for row in &mut live.rows {
+            *row = actual
+                .rows
+                .iter()
+                .find(|done| done.path == row.path)
+                .unwrap()
+                .clone();
+        }
+        live.pending.clear();
+        let projected = project_live(&live, &flow, &Default::default(), None);
+        let metrics = live_metrics(&projected, &flow).unwrap();
+        let column = &metrics.columns[0];
+        assert_eq!((column.correct, column.incorrect), (1, 1));
+        assert_eq!(
+            column.matrix.as_ref().unwrap().counts,
+            [vec![0, 1], vec![0, 1]]
+        );
+        let mut finished = actual;
+        finalize(&mut finished, &flow, &ctx);
+        assert_eq!(projected.verdicts, finished.verdicts);
+        assert_eq!(projected.trends, finished.trends);
+    }
+
+    #[test]
+    fn conditional_report_columns_honor_selection_without_evaluating_branches() {
+        let flow = parse_flow(
+            r#"value=original
+IF "{{missing.status}}" == "200"
+    value=changed
+    REQUEST unavailable
+    REPORT REQUEST proc AS chosen SHOW(HttpStatus) HIDE(Secret) WITH
+        Verdict: body
+    END
+    REPORT "{{missing.capture}}" AS Conditional
+ELSE
+    REPORT REQUEST proc AS other HIDE(Secret)
+END
+REPORT value AS Unchanged
+"#,
+        )
+        .unwrap();
+        let entries = [entry("proc", &[("Secret", "body"), ("Verdict", "status")])];
+        let fake = Fake::new(&[]);
+        let ctx = RunContext {
+            runner: &DryRunner,
+            ..ctx_over(&entries, &[], &fake)
+        };
+        let preview = run_flow_raw(&flow, &ctx);
+        assert!(preview.errors.is_empty(), "{:?}", preview.errors);
+        assert_eq!(
+            preview.column_order,
+            [
+                "chosen.HttpStatus",
+                "chosen.Verdict",
+                "Conditional",
+                "other.Verdict",
+                "Unchanged"
+            ]
+        );
+        assert_eq!(preview.rows.len(), 1);
+        assert_eq!(preview.rows[0].cells["Unchanged"], "original");
+        assert_eq!(
+            preview.rows[0].cells.len(),
+            1,
+            "neither branch contributes guessed values"
+        );
+    }
+
     #[test]
     fn live_metrics_are_laid_out_at_zero_before_the_first_row() {
         let entries = [graph_entry("r", &[], &[])];
@@ -11036,7 +11507,7 @@ mod tests {
             entries: &[],
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(dir.clone()),
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -11108,7 +11579,7 @@ mod tests {
             entries: &[],
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(dir.clone()),
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -11282,7 +11753,7 @@ mod tests {
             base_vars: [("ANSWER".to_string(), "yes".to_string())]
                 .into_iter()
                 .collect(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(dir.clone()),
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -11323,7 +11794,7 @@ mod tests {
             entries: &[],
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -11357,7 +11828,7 @@ mod tests {
             entries: &[],
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &dry,
             strings: crate::i18n::Strings::english(),
@@ -11450,7 +11921,7 @@ mod tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -11481,7 +11952,7 @@ mod tests {
             entries: &[],
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -11518,7 +11989,7 @@ mod tests {
             entries: &[],
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(dir.clone()),
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -11555,7 +12026,7 @@ mod tests {
             entries: &[],
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -11585,7 +12056,7 @@ mod tests {
             entries: &[],
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -11611,7 +12082,7 @@ mod tests {
             entries: &[],
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -11639,7 +12110,7 @@ mod tests {
             entries: &[],
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(dir.clone()),
             runner: &fake,
             strings: crate::i18n::Strings::english(),
@@ -11888,7 +12359,7 @@ mod helper_collection_tests {
             entries: &primary,
             helpers: &helpers,
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &runner,
             strings: crate::i18n::Strings::english(),
@@ -11975,7 +12446,7 @@ mod timing_column_tests {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::new(),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: None,
             runner: &runner,
             strings: crate::i18n::Strings::english(),

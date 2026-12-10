@@ -2452,9 +2452,12 @@ mod tests {
 
     fn env_token(value: &str, resolved: bool) -> Environment {
         Environment {
+            source_baseline: None,
             id: 0,
             name: "e".into(),
             vars: vec![EnvVar {
+                resolution_id: crate::environment::next_env_id(),
+                runtime_override: false,
                 key: "API_TOKEN".into(),
                 value: value.into(),
                 source: ValueSource::OnePassword,
@@ -2502,6 +2505,8 @@ mod tests {
 
     fn secret_var(key: &str, resolved: bool, loading: bool) -> EnvVar {
         EnvVar {
+            resolution_id: crate::environment::next_env_id(),
+            runtime_override: false,
             key: key.into(),
             value: "{{ op://x }}".into(),
             source: ValueSource::OnePassword,
@@ -2516,6 +2521,7 @@ mod tests {
 
     fn env_with(vars: Vec<EnvVar>) -> Environment {
         Environment {
+            source_baseline: None,
             id: 1,
             name: "e".into(),
             vars,
@@ -2600,6 +2606,8 @@ mod tests {
 
     fn plain_var(key: &str, value: &str) -> EnvVar {
         EnvVar {
+            resolution_id: crate::environment::next_env_id(),
+            runtime_override: false,
             key: key.into(),
             value: value.into(),
             source: ValueSource::Literal,
@@ -3125,6 +3133,8 @@ mod tests {
     #[test]
     fn collection_vars_includes_captures_overriding_env() {
         let env = env_with(vec![EnvVar {
+            resolution_id: crate::environment::next_env_id(),
+            runtime_override: false,
             key: "access_token".into(),
             value: "from-env".into(),
             source: ValueSource::Literal,
@@ -3151,6 +3161,8 @@ mod tests {
     #[test]
     fn base_url_is_not_substituted_from_app_vars() {
         let env = env_with(vec![EnvVar {
+            resolution_id: crate::environment::next_env_id(),
+            runtime_override: false,
             key: "API_TOKEN".into(),
             value: "t".into(),
             source: ValueSource::Literal,
@@ -3288,6 +3300,8 @@ mod tests {
         use crate::environment::SECRET_MASK;
         let env = env_with(vec![
             EnvVar {
+                resolution_id: crate::environment::next_env_id(),
+                runtime_override: false,
                 key: "HOST".into(),
                 value: "h".into(),
                 source: ValueSource::Literal,
@@ -3299,6 +3313,8 @@ mod tests {
                 raw: String::new(),
             },
             EnvVar {
+                resolution_id: crate::environment::next_env_id(),
+                runtime_override: false,
                 key: "PORT".into(),
                 value: "8080".into(),
                 source: ValueSource::ProcessEnv,
@@ -3312,6 +3328,8 @@ mod tests {
             secret_var("TOK", false, true),  // loading (pending)
             secret_var("BAD", false, false), // failed
             EnvVar {
+                resolution_id: crate::environment::next_env_id(),
+                runtime_override: false,
                 key: "SECRET".into(),
                 value: "real".into(),
                 source: ValueSource::OnePassword,
@@ -3375,6 +3393,8 @@ mod tests {
     fn subst_display_substitutes_known_and_keeps_unavailable() {
         let env = env_with(vec![
             EnvVar {
+                resolution_id: crate::environment::next_env_id(),
+                runtime_override: false,
                 key: "HOST".into(),
                 value: "example.test".into(),
                 source: ValueSource::Literal,

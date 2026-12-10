@@ -1,8 +1,7 @@
 //! Left-bottom panel: Global Environments — activate one for substitution,
 //! link one to the active collection, edit variables, and load/save `.vars`
-//! files. A *resolved* secret value is shown but never editable (its provider
-//! reference is the source of truth); one that failed to resolve is editable,
-//! so a value can be pasted in when the provider isn't available.
+//! files. Provider values can be refreshed or temporarily overridden without
+//! changing their saved references. Storing an edit as plaintext is explicit.
 
 use eframe::egui::{self, RichText};
 
@@ -10,6 +9,77 @@ use crate::environment::{EnvVar, PendingSecret, ValueSource, spawn_resolution};
 use crate::i18n::Strings;
 
 use super::app::{Dialog, EnvPanelTab, GuiApp, OpenKind, PromptKind, SaveKind};
+
+pub(crate) enum EnvAction {
+    Refresh(u64, usize),
+    Close(u64),
+    Revert(u64),
+    Reload(crate::environment::Environment, Vec<PendingSecret>),
+}
+
+pub(super) fn confirm_action(app: &mut GuiApp, ctx: &egui::Context, action: EnvAction) {
+    let text = match &action {
+        EnvAction::Refresh(..) => app.strings.env_refresh_override_confirm,
+        EnvAction::Close(..) => app.strings.env_delete_confirm,
+        EnvAction::Revert(..) => app.strings.env_revert_confirm,
+        EnvAction::Reload(..) => app.strings.env_reload_edits_confirm,
+    };
+    let mut answer = None;
+    egui::Window::new(app.strings.gui_environments)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.label(text);
+            ui.horizontal(|ui| {
+                if ui.button(app.strings.confirm_yes).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button(app.strings.confirm_no).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+    match answer {
+        Some(true) => apply_action(app, action),
+        Some(false) => {}
+        None => app.dialog = Some(Dialog::Environment(action)),
+    }
+}
+
+fn apply_action(app: &mut GuiApp, action: EnvAction) {
+    let mut resolution = None;
+    match action {
+        EnvAction::Close(id) => app.session.delete_environment(id),
+        EnvAction::Refresh(id, index) => {
+            if let Some(env) = app.session.global_envs.iter_mut().find(|e| e.id == id) {
+                if let Some(p) = env.vars.get_mut(index).and_then(|var| var.reload(index)) {
+                    resolution = Some((id, vec![p]));
+                }
+                env.refresh_change_flags();
+            }
+        }
+        EnvAction::Revert(id) => {
+            if let Some(env) = app.session.global_envs.iter_mut().find(|e| e.id == id) {
+                resolution = Some((id, env.revert_all()));
+            }
+        }
+        EnvAction::Reload(env, pending) => {
+            if let Some(existing) = app.session.global_envs.iter_mut().find(|e| e.id == env.id) {
+                resolution = Some((env.id, pending));
+                *existing = env;
+            }
+        }
+    }
+    if let Some((id, pending)) = resolution
+        && !pending.is_empty()
+    {
+        app.session.pending_env.push(spawn_resolution(id, pending));
+    }
+    for col in &mut app.session.collections {
+        col.invalidate_request_json();
+    }
+    app.session.save();
+}
 
 fn source_label(source: ValueSource) -> Option<&'static str> {
     match source {
@@ -111,6 +181,7 @@ fn environment_copy(
     copy.name = name;
     copy.path = None;
     copy.git_origin = None;
+    copy.source_baseline = None;
     let mut pending = Vec::new();
     for (i, var) in copy.vars.iter_mut().enumerate() {
         // In-flight results target the original id, not this copy.
@@ -171,7 +242,7 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
             s.gui_no_environments,
             s.gui_active,
             s.gui_active_tooltip,
-            s.gui_delete,
+            s.env_close,
             s.gui_save_ellipsis,
         )
     };
@@ -304,6 +375,9 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
     let mut resolve: Option<(u64, Vec<PendingSecret>)> = None;
     let mut open_file: Option<std::path::PathBuf> = None;
     let mut changed = false;
+    let mut refresh = None;
+    let mut revert = None;
+    let mut changes = None;
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -381,7 +455,7 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
                 // A folder icon marks the environments that came from the open
                 // workspace, so the panel's two sources stay distinguishable.
                 let header = format!(
-                    "{}{}{}",
+                    "{}{}{}{}",
                     if is_active {
                         format!("{} ", super::icons::PASS)
                     } else {
@@ -395,6 +469,11 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
                         String::new()
                     },
                     name,
+                    if app.session.global_envs[idx].has_local_changes() {
+                        format!(" {}", super::icons::EDITED)
+                    } else {
+                        String::new()
+                    },
                 );
 
                 let mut text = RichText::new(header);
@@ -407,6 +486,9 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
                 // here: loading it alone would leave the user looking at a
                 // collapsed row and no sign anything had happened.
                 let reveal = reveal_target == Some(id);
+                if reveal {
+                    app.env_save_target = Some(id);
+                }
                 let id_salt = app.session.global_envs[idx]
                     .path
                     .as_ref()
@@ -447,15 +529,38 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
                             }
                         });
                         ui.add_space(4.0);
-                        let (edited, pending) = var_editor(
+                        if ui.button(app.strings.changes_view).clicked() {
+                            changes = Some(id);
+                        }
+                        if app.session.global_envs[idx].source_baseline().is_some()
+                            && app.session.global_envs[idx].has_local_changes()
+                            && ui.button(app.strings.env_revert).clicked()
+                        {
+                            revert = Some(id);
+                        }
+                        let (edited, pending, requested_refresh, view_changes) = var_editor(
                             ui,
                             &theme,
                             &app.strings,
                             &mut app.session.global_envs[idx].vars,
                             &overridden,
                         );
+                        if let Some(index) = requested_refresh {
+                            refresh = Some((id, index));
+                        }
+                        if view_changes {
+                            changes = Some(id);
+                        }
                         if edited {
+                            app.session.global_envs[idx].refresh_change_flags();
                             changed = true;
+                        }
+                        if edited
+                            || (ui.response().contains_pointer()
+                                && ui.input(|i| i.pointer.any_pressed()))
+                        {
+                            app.env_save_target = Some(id);
+                            app.focus = super::Focus::GlobalEnv;
                         }
                         // A pasted value that is itself an `op://`/`ssm:`
                         // reference needs resolving like any other, or it sits
@@ -469,6 +574,10 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
                 // workspace can hold more environments than fit in it.
                 if reveal {
                     header.scroll_to_me(Some(egui::Align::Center));
+                }
+                if header.clicked() || header.secondary_clicked() {
+                    app.env_save_target = Some(id);
+                    app.focus = super::Focus::GlobalEnv;
                 }
                 // The row's buttons live *inside* the collapsing body, so
                 // switching environments used to mean expanding a row, clicking
@@ -492,6 +601,10 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
                     ui.separator();
                     if ui.button(lbl_save).clicked() {
                         save = Some(id);
+                        ui.close();
+                    }
+                    if ui.button(app.strings.changes_view).clicked() {
+                        changes = Some(id);
                         ui.close();
                     }
                     if ui.button(app.strings.gui_duplicate).clicked() {
@@ -532,7 +645,38 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.session.set_tab_env(ci, Some(id));
     }
     if let Some(id) = delete {
-        app.session.delete_environment(id);
+        if app.session.confirm_on_delete_env
+            || app
+                .session
+                .global_envs
+                .iter()
+                .find(|e| e.id == id)
+                .is_some_and(|e| e.has_local_changes())
+        {
+            app.dialog = Some(Dialog::Environment(EnvAction::Close(id)));
+        } else {
+            apply_action(app, EnvAction::Close(id));
+        }
+    }
+    if let Some(id) = changes {
+        app.open_environment_changes_for(id);
+    }
+    if let Some(id) = revert {
+        app.dialog = Some(Dialog::Environment(EnvAction::Revert(id)));
+    }
+    if let Some((id, index)) = refresh {
+        let override_edit = app
+            .session
+            .global_envs
+            .iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.vars.get(index))
+            .is_some_and(EnvVar::has_runtime_override);
+        if override_edit {
+            app.dialog = Some(Dialog::Environment(EnvAction::Refresh(id, index)));
+        } else {
+            apply_action(app, EnvAction::Refresh(id, index));
+        }
     }
     if let Some(id) = save {
         super::menu::save_via_picker(app, SaveKind::Environment(id));
@@ -556,6 +700,7 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
         for col in &mut app.session.collections {
             col.invalidate_request_json();
         }
+        app.session.save();
     }
 }
 
@@ -586,6 +731,7 @@ fn vars_group_header(ui: &mut egui::Ui, theme: &super::theme::GuiTheme, label: &
 /// [`EnvVar`] so the borrow of `app.session` can end before the tab's Reveal
 /// toggle needs `app` mutably.
 struct VarRow {
+    secret: bool,
     key: String,
     dot: egui::Color32,
     value: String,
@@ -621,6 +767,7 @@ fn variables_tab(app: &mut GuiApp, ui: &mut egui::Ui) {
             e.vars
                 .iter()
                 .map(|v| VarRow {
+                    secret: v.is_secret(),
                     key: v.key.clone(),
                     // Status dot colour-matched to the request substitution
                     // scheme, as the terminal UI's popup does it: orange =
@@ -686,10 +833,13 @@ fn variables_tab(app: &mut GuiApp, ui: &mut egui::Ui) {
         s.gui_reveal_hint,
     );
 
-    // The Reveal toggle sits above both groups rather than beside the Captures
-    // heading: it is the tab's one control, and putting it on a heading that
-    // scrolls away would take it off screen just as a long list needs it.
+    let bound_env = app.session.collections[ci].env_id;
+    let mut view_changes = false;
+    // Keep these controls visible while long variable lists scroll.
     ui.horizontal(|ui| {
+        if bound_env.is_some() && ui.button(s.changes_view).clicked() {
+            view_changes = true;
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if super::widgets::selectable(ui, app.vars_reveal, lbl_reveal)
                 .on_hover_text(tip_reveal)
@@ -731,7 +881,14 @@ fn variables_tab(app: &mut GuiApp, ui: &mut egui::Ui) {
                                         .on_hover_text(tip_overridden);
                                 }
                                 label.context_menu(|ui| {
-                                    if ui.button(lbl_copy).clicked() {
+                                    if ui
+                                        .button(if row.secret {
+                                            s.env_copy_masked
+                                        } else {
+                                            lbl_copy
+                                        })
+                                        .clicked()
+                                    {
                                         to_copy = Some(row.copy.clone());
                                         ui.close();
                                     }
@@ -787,18 +944,14 @@ fn variables_tab(app: &mut GuiApp, ui: &mut egui::Ui) {
     if let Some(v) = to_copy {
         ui.ctx().copy_text(v);
     }
+    if view_changes && let Some(id) = bound_env {
+        app.open_environment_changes_for(id);
+    }
 }
 
-/// Editable variable table for one environment. Literal values are editable in
-/// place; a secret-backed value that resolved shows its provider and a mask,
-/// since the `.vars` reference is the source of truth and there is nothing
-/// useful to type over it.
-///
-/// One that *failed* to resolve is editable: the reference is a source of truth
-/// for nothing, and there may be no way to make the provider work from here. An
-/// `op://`/`ssm:` value typed in is kept in memory only, as when editing a
-/// resolved secret in the TUI - the reference stays in `raw`, and the pasted
-/// value is never written to the plaintext state file.
+/// Editable sources and temporary secret overrides. Provider edits default to
+/// memory-only, matching the terminal UI; refresh confirms replacing only
+/// those overrides, not ordinary source edits.
 ///
 /// Returns whether anything changed, and any pasted value that is itself a
 /// provider reference and so needs background resolution.
@@ -808,13 +961,16 @@ fn var_editor(
     s: &Strings,
     vars: &mut Vec<EnvVar>,
     overridden: &std::collections::HashSet<String>,
-) -> (bool, Vec<PendingSecret>) {
+) -> (bool, Vec<PendingSecret>, Option<usize>, bool) {
     let mut changed = false;
     let mut pending: Vec<PendingSecret> = Vec::new();
     let mut remove: Option<usize> = None;
+    let mut refresh = None;
+    let mut view_changes = false;
     // Give the key ~40% of the free width so it grows with the panel instead of
     // staying a fixed sliver next to the filling value (see `split_key_width`).
-    let key_w = super::widgets::split_key_width(ui, 42.0);
+    let marker_w = ui.spacing().interact_size.y;
+    let key_w = super::widgets::split_key_width(ui, 42.0 + marker_w + 8.0);
     let x_w = super::widgets::remove_width(ui);
     let row_h = ui.spacing().interact_size.y;
     super::widgets::table_rows(ui, |ui| {
@@ -824,6 +980,20 @@ fn var_editor(
             // so every cell sat a fraction lower than the one before it and the
             // table looked as though it sloped (see `widgets::table_row`).
             super::widgets::table_row(ui, |ui| {
+                if vars[i].modified || vars[i].user_added {
+                    view_changes |= ui
+                        .add_sized(
+                            [marker_w, row_h],
+                            egui::Button::new(
+                                RichText::new(super::icons::EDITED).color(theme.pending),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text(s.changes_view)
+                        .clicked();
+                } else {
+                    ui.allocate_space(egui::vec2(marker_w, row_h));
+                }
                 let source = vars[i].source;
                 if super::widgets::sized_key(
                     ui,
@@ -855,9 +1025,10 @@ fn var_editor(
                             // `.vars` is a line-per-variable format, so a
                             // pasted multi-line secret has to be flattened
                             // here rather than truncated on the way to disk.
-                            vars[i].value = crate::environment::flatten_value(&vars[i].value);
-                            vars[i].raw = vars[i].value.clone();
-                            vars[i].modified = true;
+                            let value = vars[i].value.clone();
+                            if let Some(p) = vars[i].set_user_value_secrecy(value, false, i) {
+                                pending.push(p);
+                            }
                             changed = true;
                         }
                     }
@@ -873,33 +1044,47 @@ fn var_editor(
                                 if vars[i].loading {
                                     ui.spinner();
                                     ui.colored_label(theme.pending, s.gui_resolving);
-                                } else if vars[i].resolved {
-                                    ui.colored_label(theme.dim, "••••••");
                                 } else {
-                                    // `value` still holds the reference until
-                                    // it is typed over, so comparing against
-                                    // `raw` keeps an untouched row from
-                                    // committing anything.
-                                    ui.colored_label(theme.err, s.gui_unresolved);
-                                    let w = ui.available_width().max(60.0);
-                                    if super::widgets::wrapping_field(
-                                        ui,
-                                        w,
-                                        &mut vars[i].value,
-                                        s.gui_hint_value,
-                                        theme.text,
-                                    )
-                                    .lost_focus()
-                                        && vars[i].value != vars[i].raw
-                                    {
-                                        let v = vars[i].value.clone();
-                                        let keep = vars[i].is_secret_source();
-                                        if let Some(p) = vars[i].set_user_value_secrecy(v, keep, i)
-                                        {
-                                            pending.push(p);
+                                    ui.vertical(|ui| {
+                                        let secret = vars[i].is_secret_source();
+                                        let keep_id = ui.id().with(("keep-secret", i));
+                                        let mut keep = ui.ctx().data_mut(|d| {
+                                            d.get_temp::<bool>(keep_id).unwrap_or(true)
+                                        });
+                                        if secret {
+                                            ui.checkbox(&mut keep, s.env_keep_secret)
+                                                .on_hover_text(s.env_store_literal);
+                                            ui.ctx().data_mut(|d| d.insert_temp(keep_id, keep));
                                         }
-                                        changed = true;
-                                    }
+                                        let mut value = vars[i].value.clone();
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut value)
+                                                    .password(secret && keep)
+                                                    .desired_width(ui.available_width()),
+                                            )
+                                            .changed()
+                                        {
+                                            if let Some(p) = vars[i].set_user_value_secrecy(
+                                                value,
+                                                secret && keep,
+                                                i,
+                                            ) {
+                                                pending.push(p);
+                                            }
+                                            changed = true;
+                                        }
+                                        if vars[i].can_refresh()
+                                            && ui.button(s.env_refresh).clicked()
+                                        {
+                                            refresh = Some(i);
+                                        }
+                                        if secret && ui.button(s.env_copy_masked).clicked() {
+                                            ui.ctx().copy_text(
+                                                crate::environment::SECRET_MASK.to_string(),
+                                            );
+                                        }
+                                    });
                                 }
                             },
                         );
@@ -935,12 +1120,96 @@ fn var_editor(
         vars.push(EnvVar::user(String::new(), String::new()));
         changed = true;
     }
-    (changed, pending)
+    (changed, pending, refresh, view_changes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_pencils_follow_edits_deletions_and_reverts() {
+        let mut app = GuiApp::for_test(crate::session::Session::default());
+        let (env, _) = crate::environment::parse_vars_pending("dev".into(), "A=old\nB=old");
+        let id = env.id;
+        app.session.global_envs.push(env);
+        let has_pencil =
+            |text: &[String]| text.iter().any(|t| t.contains(super::super::icons::EDITED));
+        assert!(!has_pencil(&draw(&mut app)));
+
+        let env = &mut app.session.global_envs[0];
+        env.vars[0].set_user_value_secrecy("new".into(), false, 0);
+        env.refresh_change_flags();
+        app.reveal_env = Some(id);
+        let text = draw(&mut app);
+        assert!(
+            text.iter()
+                .any(|t| t.starts_with("dev ") && has_pencil(std::slice::from_ref(t)))
+        );
+        assert!(text.iter().any(|t| t == super::super::icons::EDITED));
+
+        app.session.global_envs[0].mark_saved();
+        app.reveal_env = Some(id);
+        assert!(!has_pencil(&draw(&mut app)));
+        app.session.global_envs[0].vars.remove(1);
+        app.session.global_envs[0].refresh_change_flags();
+        assert!(
+            has_pencil(&draw(&mut app)),
+            "deletions still mark the environment"
+        );
+        app.session.global_envs[0].revert_all();
+        assert!(!has_pencil(&draw(&mut app)));
+    }
+
+    #[test]
+    fn temporary_overrides_keep_the_environment_pencil_after_source_save() {
+        let mut app = GuiApp::for_test(crate::session::Session::default());
+        let (mut env, pending) =
+            crate::environment::parse_vars_pending("dev".into(), "TOKEN={{ ssm:/token }}");
+        env.apply_update(&crate::environment::EnvUpdate {
+            env_id: env.id,
+            index: 0,
+            resolution_id: pending[0].resolution_id,
+            value: Some("original-secret".into()),
+        });
+        env.vars[0].set_user_value_secrecy("temporary-secret".into(), true, 0);
+        env.mark_saved();
+        let id = env.id;
+        app.session.global_envs.push(env);
+        app.reveal_env = Some(id);
+        let text = draw(&mut app);
+        assert!(text.iter().any(|t| t == super::super::icons::EDITED));
+        assert!(!text.iter().any(|t| t.contains("temporary-secret")));
+        app.session.global_envs[0].revert_all();
+        assert!(
+            !draw(&mut app)
+                .iter()
+                .any(|t| t.contains(super::super::icons::EDITED))
+        );
+    }
+
+    #[test]
+    fn provider_refresh_and_revert_keep_sources_separate_from_runtime() {
+        let mut app = GuiApp::for_test(crate::session::Session::default());
+        let (mut env, pending) =
+            crate::environment::parse_vars_pending("test".into(), "TOKEN={{ ssm:/token }}");
+        let id = env.id;
+        env.apply_update(&crate::environment::EnvUpdate {
+            env_id: id,
+            index: 0,
+            resolution_id: pending[0].resolution_id,
+            value: Some("provider-secret".into()),
+        });
+        env.vars[0].set_user_value_secrecy("temporary".into(), true, 0);
+        env.mark_saved();
+        app.session.global_envs.push(env);
+        apply_action(&mut app, EnvAction::Revert(id));
+        assert_eq!(app.session.global_envs[0].vars[0].value, "provider-secret");
+        assert!(!app.session.has_temporary_secret_edits());
+        apply_action(&mut app, EnvAction::Refresh(id, 0));
+        assert!(app.session.global_envs[0].vars[0].loading);
+        assert!(!app.session.global_envs[0].has_source_changes());
+    }
 
     #[test]
     fn an_environment_copy_is_independent_and_persists_only_secret_references() {
@@ -1799,7 +2068,7 @@ mod tests {
                 vec![],
             ],
         );
-        for label in ["Activate", "Save…", "Delete"] {
+        for label in ["Activate", "Save…", "Close environment"] {
             assert!(
                 painted.iter().any(|t| t == label),
                 "the menu should offer {label:?}, painted: {painted:?}"

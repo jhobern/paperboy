@@ -138,7 +138,7 @@ impl Fixture {
             entries: &entries,
             helpers: &[],
             base_vars: HashMap::from([("url".into(), environment.into())]),
-            named_envs: HashMap::new(),
+            named_envs: Default::default(),
             root: Some(self.0.clone()),
             runner: server,
             strings: crate::i18n::Strings::english(),
@@ -208,6 +208,58 @@ fn cache_environment_document_and_workflow_isolation() {
     std::fs::write(f.0.join("document.jpg"), b"document two").unwrap();
     assert!(f.run(TRAIL, &server, "dev").1.is_empty());
     assert_eq!(server.0.lock().unwrap().created, 4);
+}
+
+#[test]
+fn cache_file_failures_survive_comparison_of_otherwise_identical_rows() {
+    struct MissingUpload(Server);
+    impl EntryRunner for MissingUpload {
+        fn run(&self, entry: &HurlEntry, vars: &HashMap<String, String>) -> RunOutput {
+            if entry.title == "upload_document" {
+                return RunOutput {
+                    error: Some("Unauthorized file access: front_side_file".into()),
+                    entries: Vec::new(),
+                    generated: HashMap::new(),
+                };
+            }
+            self.0.run(entry, vars)
+        }
+    }
+    let f = Fixture::new();
+    let server = MissingUpload(Server::default());
+    let source = "CACHE document_session\nFILES (\"{{DFA_FILE}}\")\nPERSIST (session_id)\n\
+                  REQUEST create_session\nREQUEST upload_document\nEND\nREPORT DFA_FILE AS File\n";
+    let mut result = ReportResult::default();
+    for name in ["base", "candidate"] {
+        let (mut rows, errors) = f.run(source, &server, name);
+        assert!(!errors.is_empty());
+        assert_eq!(rows.len(), 1);
+        rows[0].target = Some(name.into());
+        result.rows.extend(rows);
+        result.errors.extend(errors);
+    }
+    let flow = crate::report::parse_flow(
+        "FOR T IN ENVS BASELINE(\"base\"), COMPARISON(\"candidate\")\nEND\n",
+    )
+    .unwrap();
+    let roles = crate::report::compare::comparison_roles(&flow).unwrap();
+    crate::report::compare::apply(&mut result, &roles);
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.rows[0].cells[crate::report::compare::RESULT_COLUMN],
+        crate::report::compare::FAILED
+    );
+    assert!(
+        result.rows[0]
+            .errors
+            .iter()
+            .any(|e| e.contains("Unauthorized file access"))
+    );
+    assert!(
+        result.baseline_errors[&0]
+            .iter()
+            .any(|e| e.contains("Unauthorized file access"))
+    );
 }
 
 #[test]

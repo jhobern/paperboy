@@ -4662,6 +4662,7 @@ fn app_with_resolved_secret(secret: &str) -> TuiApp {
     let (mut env, pending) =
         crate::environment::parse_vars_pending("e".into(), "TOKEN={{ op://V/i/f }}");
     env.apply_update(&crate::environment::EnvUpdate {
+        resolution_id: pending[0].resolution_id,
         env_id: env.id,
         index: pending[0].index,
         value: Some(secret.to_string()),
@@ -5827,6 +5828,7 @@ fn git_icon_shown_on_env_heading_independently_of_the_collection_origin() {
         .push(Collection::new("local-collection".into(), Vec::new()));
     let ci = app.collections.len() - 1;
     let env = Environment {
+        source_baseline: None,
         id: 0,
         name: "staging".into(),
         vars: Vec::new(),
@@ -5874,6 +5876,7 @@ fn the_active_environment_is_pinned_above_the_list() {
         let id = add_global_env(
             &mut app,
             Environment {
+                source_baseline: None,
                 id: i + 1,
                 name: format!("env-{i:02}"),
                 vars: Vec::new(),
@@ -5925,6 +5928,7 @@ fn the_pinned_line_says_when_no_environment_is_active() {
     add_global_env(
         &mut app,
         Environment {
+            source_baseline: None,
             id: 0,
             name: "staging".into(),
             vars: Vec::new(),
@@ -7159,6 +7163,7 @@ fn r_reloads_only_a_failed_env_var_and_leaves_others_alone() {
     let (mut env, _pending) =
         crate::environment::parse_vars_pending("e".into(), "TOKEN={{ op://V/i/f }}\nPLAIN=hello");
     env.apply_update(&crate::environment::EnvUpdate {
+        resolution_id: env.vars[0].resolution_id,
         env_id: env.id,
         index: 0,
         value: None,
@@ -7244,18 +7249,19 @@ fn both_variable_groups_are_labelled_and_the_selection_skips_the_heading() {
 }
 
 #[test]
-fn r_is_a_no_op_when_the_selected_var_did_not_fail() {
+fn r_refreshes_an_already_resolved_provider_value() {
     let mut app = app_with_resolved_secret("s3cr3t");
     open_only_env_popup(&mut app);
     app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
     assert!(
-        app.pending_env.is_empty(),
-        "nothing to retry for an already-resolved variable"
+        !app.pending_env.is_empty(),
+        "an already-resolved provider value can be refreshed"
     );
     assert!(
-        app.status.is_none(),
-        "no status message when there was nothing to reload"
+        matches!(app.status, Some(Status::EnvVarReloading(_))),
+        "refresh reports its progress"
     );
+    assert!(only_env(&app).vars[0].loading);
 }
 
 // ── Rename tab (F2 / Enter-on-tab-bar), now that 'r' means "reload var" ──
@@ -7436,7 +7442,11 @@ fn adding_a_variable_with_an_existing_key_replaces_it() {
         "a same-name entry is replaced, not duplicated"
     );
     assert_eq!(env.vars[0].value, "plain");
-    assert!(env.vars[0].user_added);
+    assert!(
+        !env.vars[0].user_added,
+        "the key already exists in the source baseline"
+    );
+    assert!(env.vars[0].modified, "replacing a saved value is an edit");
 }
 
 #[test]
@@ -9805,9 +9815,12 @@ fn main_panel_copy_uses_the_substituted_value_not_the_raw_template() {
     let env_id = add_global_env(
         &mut app,
         Environment {
+            source_baseline: None,
             id: 0,
             name: "e".into(),
             vars: vec![EnvVar {
+                resolution_id: crate::environment::next_env_id(),
+                runtime_override: false,
                 key: "TOKEN".into(),
                 value: "secret123".into(),
                 source: ValueSource::Literal,
@@ -11229,7 +11242,7 @@ fn saving_a_collection_with_a_filled_multipart_file_field_round_trips() {
 }
 
 #[test]
-fn saving_an_environment_clears_new_and_modified_markers() {
+fn saving_an_environment_clears_source_markers_but_preserves_temporary_secrets() {
     let dir = temp_dir("saveenv");
     let path = dir.join("out.vars");
 
@@ -11258,19 +11271,64 @@ fn saving_an_environment_clears_new_and_modified_markers() {
     assert!(path.exists(), "the environment file was written");
     let env = only_env(&app);
     assert!(
-        env.vars.iter().all(|v| !v.user_added && !v.modified),
-        "all new/modified markers are cleared after saving",
+        env.vars.iter().all(|v| !v.user_added),
+        "saved source entries are no longer new",
     );
-    for v in &env.vars {
-        assert_eq!(
-            v.original_value, v.value,
-            "the saved values become the new baseline"
-        );
-    }
+    assert!(!env.has_source_changes());
+    assert!(env.vars[0].has_runtime_override());
+    assert_eq!(env.vars[0].original_value, "s3cr3t");
+    assert!(app.has_unsaved_secret_changes());
     std::fs::remove_dir_all(&dir).ok();
 }
 
 // ── Batch 6: load-browser extension filter (#8) + env-save folder memory (#16) ──
+
+#[test]
+fn env_refresh_accepts_successes_and_confirms_only_temporary_edits() {
+    let mut app = app_with_resolved_secret("provider-value");
+    open_only_env_popup(&mut app);
+    press(&mut app, KeyCode::Char('r'));
+    assert!(only_env(&app).vars[0].loading);
+    assert!(matches!(app.overlay, Some(Overlay::EnvPopup(_))));
+    let id = only_env_id(&app);
+    app.commit_prompt_with_secrecy(PromptKind::EnvValue(id, 0), "temporary".into(), true);
+    open_only_env_popup(&mut app);
+    press(&mut app, KeyCode::Char('r'));
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::Confirm {
+            action: ConfirmAction::RefreshEnvVar(..),
+            ..
+        })
+    ));
+    assert_eq!(only_env(&app).vars[0].value, "temporary");
+}
+
+#[test]
+fn env_same_source_reload_warns_for_actual_source_edits() {
+    let mut app = TuiApp::default();
+    let path = Some(std::path::PathBuf::from("environment-reload-test.vars"));
+    let id = app
+        .load_environment_text("test".into(), "A=original", path.clone(), None)
+        .unwrap();
+    assert_eq!(
+        app.load_environment_text("test".into(), "A=updated", path.clone(), None),
+        Some(id)
+    );
+    only_env_mut(&mut app).vars.remove(0);
+    assert_eq!(
+        app.load_environment_text("test".into(), "A=again", path, None),
+        None
+    );
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::Confirm {
+            action: ConfirmAction::ReloadEnvironment(_),
+            ..
+        })
+    ));
+    assert!(only_env(&app).vars.is_empty());
+}
 
 /// A load browser hides files that can't be the kind being opened (a
 /// collection load shows only `.hurl`/`.json`, plus directories to navigate),
@@ -12169,10 +12227,13 @@ fn collection_list_substitutes_and_colour_codes_by_status() {
 
     // HOST is a resolved literal (cyan); BAD is a failed secret (red).
     let env = Environment {
+        source_baseline: None,
         id: 0,
         name: "e".into(),
         vars: vec![
             EnvVar {
+                resolution_id: crate::environment::next_env_id(),
+                runtime_override: false,
                 key: "HOST".into(),
                 value: "10.0.0.1".into(),
                 source: ValueSource::Literal,
@@ -12184,6 +12245,8 @@ fn collection_list_substitutes_and_colour_codes_by_status() {
                 raw: String::new(),
             },
             EnvVar {
+                resolution_id: crate::environment::next_env_id(),
+                runtime_override: false,
                 key: "BAD".into(),
                 value: "{{ op://x }}".into(),
                 source: ValueSource::OnePassword,
@@ -19176,9 +19239,12 @@ fn run_all_entries_blocks_when_any_entry_references_a_still_pending_secret() {
     };
     let mut col = Collection::new("t".to_string(), vec![e1, e2]);
     let env = Environment {
+        source_baseline: None,
         id: 0,
         name: "e".into(),
         vars: vec![EnvVar {
+            resolution_id: crate::environment::next_env_id(),
+            runtime_override: false,
             key: "TOKEN".into(),
             value: "{{ op://x }}".into(),
             source: ValueSource::OnePassword,
@@ -19282,9 +19348,12 @@ fn run_entry_says_nothing_when_every_variable_is_defined() {
     };
     let mut col = Collection::new("t".to_string(), vec![entry]);
     let env = Environment {
+        source_baseline: None,
         id: 0,
         name: "e".into(),
         vars: vec![EnvVar {
+            resolution_id: crate::environment::next_env_id(),
+            runtime_override: false,
             key: "HOST".into(),
             value: "example.net".into(),
             source: ValueSource::Literal,
@@ -19322,9 +19391,12 @@ fn undefined_variables_name_a_loaded_environment_that_defines_them() {
         ..Default::default()
     };
     let env = Environment {
+        source_baseline: None,
         id: 0,
         name: "prod.vars".into(),
         vars: vec![EnvVar {
+            resolution_id: crate::environment::next_env_id(),
+            runtime_override: false,
             key: "HOST".into(),
             value: "example.net".into(),
             source: ValueSource::Literal,
@@ -21532,8 +21604,8 @@ fn report_tabs_survive_persist_round_trip() {
     assert_eq!(restored.reports[0].report.name, "Nightly");
     assert_eq!(restored.active_tab, active_before);
     assert!(restored.active_is_report());
-    // Restored reports are revalidated, so diagnostics are populated.
-    assert!(!restored.reports[0].report.dirty);
+    assert!(restored.reports[0].report.dirty);
+    assert_eq!(restored.reports[0].report.baseline.as_deref(), Some(""));
 }
 
 /// Rendering a full frame while a report tab is active (and while its modal
@@ -24663,6 +24735,7 @@ fn report_node_editor_ctrl_z_undoes_a_delete() {
     app.reports[idx]
         .report
         .set_text("# collection: api\nREQUEST Oauth\nREQUEST Second\n");
+    app.reports[idx].report.mark_saved();
     app.revalidate_report(idx);
     let before = app.reports[idx].report.text.clone();
     // Delete the first statement.
@@ -24670,11 +24743,16 @@ fn report_node_editor_ctrl_z_undoes_a_delete() {
     let sel_before = app.reports[idx].node_selected;
     press(&mut app, KeyCode::Delete);
     assert!(!app.reports[idx].report.text.contains("REQUEST Oauth"));
+    assert!(app.reports[idx].report.dirty);
     // Ctrl+Z brings it back exactly, and restores the selection.
     app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
     assert_eq!(
         app.reports[idx].report.text, before,
         "undo restores the pre-delete source"
+    );
+    assert!(
+        !app.reports[idx].report.dirty,
+        "undo restores the saved source"
     );
     assert_eq!(
         app.reports[idx].node_selected, sel_before,

@@ -215,6 +215,7 @@ pub fn menu_bar(app: &mut GuiApp, ui: &mut egui::Ui) {
         settings_menu(app, ui);
         view_menu(app, ui);
         help_menu(app, ui);
+        super::ready::menu(app, ui);
         // The status message rides along here, to the right of the menus,
         // exactly where the terminal UI draws it. See `GuiApp::status_message`
         // for why it is not in the status bar at the foot of the window.
@@ -265,17 +266,21 @@ fn top_menu<R>(
     app.alt_menus.register(m, resp.response.id);
 }
 
-/// The Edit menu. Currently just the one entry — undoing a request delete —
-/// but that action needed a home somewhere more discoverable than "press `u`
-/// in the terminal UI", and there was no existing menu that fit rather than
-/// stretched to accommodate it (File is about whole files; Settings and View
-/// are configuration, not an in-session action). A one-item menu is a fair
-/// trade for that: the alternative was wedging it into the Requests panel's
-/// header, which only the graphical front-end has and which was still less
-/// discoverable than the standard place every editor puts "Undo".
+/// The Edit menu groups reviewing edits and undoing a request delete.
+/// These actions belong in the standard editor menu rather than File (whole
+/// files) or Settings/View (configuration), where they are harder to discover.
 fn edit_menu(app: &mut GuiApp, ui: &mut egui::Ui) {
     let (title, mnemonic) = (app.strings.gui_menu_edit, app.strings.gui_menu_edit_key);
     top_menu(app, ui, title, mnemonic, |app, ui| {
+        if ui.button(app.strings.changes_view_all).clicked() {
+            app.dialog = Some(Dialog::AllChanges);
+            ui.close();
+        }
+        if ui.button(app.strings.changes_view).clicked() {
+            app.open_changes();
+            ui.close();
+        }
+        ui.separator();
         let ci = app.active_ci();
         // Disabled rather than hidden when there's nothing to restore, so the
         // menu's shape doesn't shift under a user who opens it out of habit —
@@ -692,10 +697,19 @@ fn unique_theme_name(app: &GuiApp, base: &str) -> String {
 // ── Dialogs ─────────────────────────────────────────────────────────────────
 
 pub fn show_dialog(app: &mut GuiApp, ctx: &egui::Context) {
+    if app.dialog.is_none()
+        && let Some((env, pending)) = app.session.pending_environment_reload.take()
+    {
+        app.dialog = Some(Dialog::Environment(super::environments::EnvAction::Reload(
+            env, pending,
+        )));
+    }
     let Some(dialog) = app.dialog.take() else {
         return;
     };
     match dialog {
+        Dialog::AllChanges => super::change_list::show(app, ctx),
+        Dialog::Changes(review) => super::changes::show(app, ctx, review),
         Dialog::Rename { target, text } => rename_dialog(app, ctx, target, text),
         Dialog::ExtractParameter {
             ci,
@@ -706,6 +720,7 @@ pub fn show_dialog(app: &mut GuiApp, ctx: &egui::Context) {
             name,
         } => extract_parameter_dialog(app, ctx, ci, entry, target, value, range, name),
         Dialog::Prompt { kind, text } => prompt_dialog(app, ctx, kind, text),
+        Dialog::Environment(action) => super::environments::confirm_action(app, ctx, action),
         Dialog::ProbeBuilder(builder) => probe_builder_dialog(app, ctx, builder),
         Dialog::Theme(state) => theme_dialog(app, ctx, *state),
         Dialog::CloseGitWorkspace { ci, root } => close_git_workspace_dialog(app, ctx, ci, root),
@@ -1726,15 +1741,54 @@ fn unsaved_quit_dialog(app: &mut GuiApp, ctx: &egui::Context, count: usize, tabs
             .replace("{t}", &tabs),
     );
     let save_all = app.strings.gui_save_all_and_quit;
+    let temporary_secrets = app.session.has_temporary_secret_edits();
+    let reports = app.reports_lost_on_exit();
+    let mut review_report = None;
     let mut decided = false;
     let mut save_then_quit = false;
     let decided = modal(ctx, title, |ui| {
-        ui.colored_label(app.theme.text, question);
+        if count > 0 {
+            ui.colored_label(app.theme.text, question);
+        }
+        if temporary_secrets {
+            ui.colored_label(app.theme.pending, app.strings.confirm_exit_secrets);
+        }
+        if !reports.is_empty() {
+            ui.colored_label(app.theme.pending, app.strings.gui_quit_reports_warning);
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    for (key, name, running) in &reports {
+                        ui.push_id(key, |ui| {
+                            ui.label(name);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(
+                                    app.theme.pending,
+                                    if *running {
+                                        app.strings.gui_report_running
+                                    } else {
+                                        app.strings.gui_report_unexported
+                                    },
+                                );
+                                if ui.button(app.strings.gui_review_report_results).clicked() {
+                                    review_report = Some(key.clone());
+                                    decided = true;
+                                }
+                            });
+                        });
+                    }
+                });
+        }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             // Offered first: it is the only answer that keeps the work, so it
             // should be the one the eye lands on before "Quit anyway".
-            if ui.button(save_all).clicked() {
+            // Saving source files cannot preserve report output or running work.
+            if count > 0
+                && !temporary_secrets
+                && reports.is_empty()
+                && ui.button(save_all).clicked()
+            {
                 save_then_quit = true;
                 decided = true;
             }
@@ -1750,6 +1804,10 @@ fn unsaved_quit_dialog(app: &mut GuiApp, ctx: &egui::Context, count: usize, tabs
     })
     .dismissed
         || decided;
+    if let Some(key) = review_report {
+        app.open_ready_result(&key);
+        return;
+    }
     if save_then_quit {
         // A save that fails must not take the app down with it -- the dialog
         // comes back reporting the file that refused, so the work is still
@@ -2006,6 +2064,7 @@ pub fn open_via_picker(app: &mut GuiApp, kind: OpenKind) {
 pub enum PickAction {
     Open(OpenKind),
     Save(SaveKind),
+    ChangesSave(Box<super::change_list::SaveRequest>),
     /// A `root:` / `baseline:` / `collection:` path in the report editor's
     /// settings panel.
     ReportHeaderFile {
@@ -2073,6 +2132,14 @@ pub fn poll_pending_pick(app: &mut GuiApp) {
     // The report editor's own pickers write into the open editor rather than
     // loading a file, so they have no error to report.
     match action {
+        PickAction::ChangesSave(request) => {
+            if let Some(path) = picked
+                && let Err(error) = request.save_to(app, &path)
+            {
+                app.session.status = Some(crate::i18n::Status::Error(error));
+            }
+            return;
+        }
         PickAction::ReportParamPath { name } => {
             if let Some(path) = picked.as_ref()
                 && let Some(ed) = app.report_editor.as_mut()
@@ -2192,7 +2259,9 @@ fn apply_open(app: &mut GuiApp, kind: OpenKind, path: &Path) -> Result<(), Strin
                     .reports
                     .push(crate::persistence::PersistedReport {
                         name: report.name.clone(),
+                        fallback_name: Some(report.fallback_name.clone()),
                         text: report.text.clone(),
+                        baseline: report.baseline.clone(),
                         path: Some(path_str.clone()),
                         git_origin: None,
                         workspace_root: None,
@@ -2311,16 +2380,28 @@ fn save_picker_kind(kind: SaveKind) -> PickerKind {
 /// What "Save" (the File menu entry and Ctrl+S) writes: whatever is in front of
 /// the user.
 ///
-/// The open report editor wins when there is one, since it is drawn over the
+/// The focused environment wins first; otherwise the open report editor wins,
+/// since it is drawn over the
 /// request view and is the thing being edited; otherwise it is the active
 /// collection tab. Reported as a `SaveKind` so the fallback to a picker, when
 /// the target has never been written anywhere, needs no second decision about
 /// what is being saved.
-pub fn active_save_kind(app: &GuiApp) -> SaveKind {
-    if app.report_editor.is_some() {
-        SaveKind::Report
+pub fn active_save_kind(app: &GuiApp) -> Option<SaveKind> {
+    if app.focus == super::Focus::GlobalEnv {
+        app.env_save_target
+            .filter(|id| app.session.global_envs.iter().any(|env| env.id == *id))
+            .or_else(|| {
+                app.session
+                    .collections
+                    .get(app.active_ci())
+                    .and_then(|c| c.env_id)
+            })
+            .filter(|id| app.session.global_envs.iter().any(|env| env.id == *id))
+            .map(SaveKind::Environment)
+    } else if app.report_editor.is_some() {
+        Some(SaveKind::Report)
     } else {
-        SaveKind::Collection
+        Some(SaveKind::Collection)
     }
 }
 
@@ -2330,10 +2411,17 @@ pub fn active_save_kind(app: &GuiApp) -> SaveKind {
 /// anywhere -- there is no path to save to, and refusing outright would leave
 /// Ctrl+S doing nothing on exactly the documents most likely to need saving.
 /// An item that *does* know its file is written without a dialog: a save
-/// shortcut that always asks where is no shortcut.
+/// shortcut that always asks where is no shortcut. Environments follow their
+/// panel's existing Save action, which always offers the environment picker.
 pub fn save_active(app: &mut GuiApp) {
     match active_save_kind(app) {
-        SaveKind::Report => match app.report_editor.as_mut() {
+        None => {
+            app.session.status = Some(crate::i18n::Status::Error(
+                app.strings.gui_nothing_to_save.into(),
+            ));
+        }
+        Some(kind @ SaveKind::Environment(_)) => save_via_picker(app, kind),
+        Some(SaveKind::Report) => match app.report_editor.as_mut() {
             Some(ed) if ed.report.path.is_some() => {
                 super::report_editor::request_save(ed);
             }
@@ -2368,7 +2456,8 @@ pub fn save_active(app: &mut GuiApp) {
 /// the menu can say which of the two it is about to do.
 pub fn save_active_has_path(app: &GuiApp) -> bool {
     match active_save_kind(app) {
-        SaveKind::Report => app
+        None | Some(SaveKind::Environment(_)) => false,
+        Some(SaveKind::Report) => app
             .report_editor
             .as_ref()
             .is_some_and(|e| e.report.path.is_some()),
@@ -2495,6 +2584,7 @@ fn apply_save(app: &mut GuiApp, kind: SaveKind, path: &Path) -> Result<(), Strin
         SaveKind::Environment(id) => {
             if let Some(e) = app.session.global_envs.iter_mut().find(|e| e.id == id) {
                 e.path = Some(path.to_path_buf());
+                e.mark_saved();
             }
         }
         SaveKind::Response | SaveKind::ReportBaseline | SaveKind::Report => {}
@@ -3200,6 +3290,122 @@ mod tests {
         GuiApp::for_test(Session::default())
     }
 
+    #[test]
+    fn quit_dialog_lists_reports_and_offers_review_cancel_or_explicit_quit() {
+        fn text(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().into(), t.pos + t.galley.size() / 2.0))
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| text(s, out)),
+                _ => {}
+            }
+        }
+        fn click(app: &mut GuiApp, label: &str) -> egui::FullOutput {
+            let ctx = egui::Context::default();
+            let mut time = 0.0;
+            let mut frame = |app: &mut GuiApp, events| {
+                time += 0.1;
+                ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(time),
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1000.0, 800.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |_ui| show_dialog(app, &ctx),
+                )
+            };
+            for _ in 0..3 {
+                frame(app, vec![]);
+            }
+            let out = frame(app, vec![]);
+            let mut painted = Vec::new();
+            for s in &out.shapes {
+                text(&s.shape, &mut painted);
+            }
+            assert!(painted.iter().any(|(s, _)| s.contains("background")));
+            assert!(painted.iter().any(|(s, _)| s.contains("finished")));
+            assert!(
+                painted
+                    .iter()
+                    .any(|(s, _)| s == app.strings.gui_report_unexported)
+            );
+            assert!(
+                !painted
+                    .iter()
+                    .any(|(s, _)| s == app.strings.gui_save_all_and_quit),
+                "saving request sources must not bypass the report warning"
+            );
+            let pos = painted.iter().find(|(s, _)| s == label).unwrap().1;
+            frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+        }
+        let mut app = app();
+        for (name, running) in [("background", true), ("finished", false)] {
+            let report = crate::report::Report::from_text(name, "REQUEST test\n");
+            app.open_report_editor(super::super::report_editor::ReportOrigin::Workspace, report);
+            let ed = app.report_editor.as_mut().unwrap();
+            if running {
+                let (handle, _tx) = super::super::report_run::test_handle();
+                ed.run = Some(handle);
+            } else {
+                ed.result = Some(crate::report::model::ReportResult::default());
+            }
+        }
+        let review = app.strings.gui_review_report_results;
+        let cancel = app.strings.gui_cancel;
+        let quit = app.strings.gui_quit_anyway;
+        for label in [review, cancel, quit] {
+            app.dialog = Some(Dialog::UnsavedQuit {
+                count: 1,
+                tabs: "workspace".into(),
+            });
+            let out = click(&mut app, label);
+            assert!(app.dialog.is_none());
+            if label == quit {
+                assert!(app.allow_close);
+                assert!(
+                    out.viewport_output
+                        .values()
+                        .any(|v| v.commands.contains(&egui::ViewportCommand::Close))
+                );
+            } else {
+                assert!(!app.allow_close);
+                assert_eq!(app.reports_lost_on_exit().len(), 2);
+            }
+        }
+        let ed = app.report_editor.as_ref().unwrap();
+        assert_eq!(ed.report.name, "background");
+        assert!(ed.view == super::super::report_editor::EditorView::Results);
+        assert!(ed.run.is_some());
+    }
+
     /// Every picker leaves a trail: after the report editor's own parameter
     /// dialog lands somewhere, the next dialog that has no seed of its own
     /// opens there rather than back at square one.
@@ -3639,12 +3845,12 @@ mod tests {
     #[test]
     fn the_open_report_is_what_save_saves() {
         let mut app = app();
-        assert_eq!(active_save_kind(&app), SaveKind::Collection);
+        assert_eq!(active_save_kind(&app), Some(SaveKind::Collection));
         app.report_editor = Some(crate::gui::report_editor::ReportEditor::new(
             crate::gui::report_editor::ReportOrigin::Session(0),
             crate::report::Report::scratch("r"),
         ));
-        assert_eq!(active_save_kind(&app), SaveKind::Report);
+        assert_eq!(active_save_kind(&app), Some(SaveKind::Report));
         assert!(
             !save_active_has_path(&app),
             "a scratch report has no file, so Save has to ask where"
@@ -3666,7 +3872,9 @@ mod tests {
             .reports
             .push(crate::persistence::PersistedReport {
                 name: "r".into(),
+                fallback_name: None,
                 text: String::new(),
+                baseline: Some(String::new()),
                 path: None,
                 git_origin: None,
                 workspace_root: None,

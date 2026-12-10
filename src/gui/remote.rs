@@ -480,8 +480,8 @@ impl SaveFlow {
         }
     }
 
-    /// After a successful push: clear the tab's edit markers exactly as a local
-    /// save does and, for a branch target only, remember where it now lives. A
+    /// After a successful push: reconcile markers with the submitted source
+    /// and, for a branch target only, remember where it now lives. A
     /// tag is a snapshot, so later edits keep following the branch.
     fn finish_save(&mut self, app: &mut GuiApp, commit_sha: &str) -> bool {
         let Some(flow) = self.flow.as_ref() else {
@@ -489,26 +489,40 @@ impl SaveFlow {
         };
         let repin = flow.target_kind.repins_origin();
         match flow.source {
-            SaveSource::Collection { ci } => {
-                let Some(col) = app.session.collections.get_mut(ci) else {
+            SaveSource::Collection { .. } => {
+                let Some(snapshot) = &flow.submitted_collection else {
+                    return false;
+                };
+                let Some(col) = app
+                    .session
+                    .collections
+                    .iter_mut()
+                    .find(|c| c.id == snapshot.collection_id)
+                else {
                     self.local_error = Some(app.strings.gui_git_err_collection_closed.to_string());
                     return false;
                 };
-                if repin {
+                if col.mark_saved_snapshot(snapshot) && repin {
                     col.git_origin = Some(flow.pushed_origin());
                 }
-                // The push *is* this collection's save, so clear its edit
-                // markers exactly as a local Save does.
-                col.mark_saved();
-                if repin
-                    && flow.include_env
+                if flow.include_env
                     && let Some(env_id) = self.env.as_ref().map(|e| e.id)
                     && let Some(env) = app.session.global_envs.iter_mut().find(|e| e.id == env_id)
                 {
-                    env.git_origin = Some(GitOrigin {
-                        path: flow.env_path.trim().to_string(),
-                        ..flow.pushed_origin()
-                    });
+                    if let Some((_, text)) = flow
+                        .submitted_files
+                        .iter()
+                        .find(|(path, _)| path == flow.env_path.trim())
+                        && let Ok(sources) = crate::environment::parse_sources(text)
+                    {
+                        env.mark_saved_sources(sources);
+                    }
+                    if repin {
+                        env.git_origin = Some(GitOrigin {
+                            path: flow.env_path.trim().to_string(),
+                            ..flow.pushed_origin()
+                        });
+                    }
                 }
             }
             SaveSource::Workspace { ci, filter, .. } => {
@@ -528,9 +542,24 @@ impl SaveFlow {
             }
             SaveSource::Report { .. } => {
                 if let Some(editor) = app.report_editor.as_mut() {
-                    editor.report.dirty = false;
+                    if let Some((_, text)) = flow
+                        .submitted_files
+                        .iter()
+                        .find(|(path, _)| path == flow.path.trim())
+                    {
+                        editor.report.mark_saved_text(text.clone());
+                    }
                     if repin {
                         editor.report.git_origin = Some(flow.pushed_origin());
+                    }
+                    if let super::report_editor::ReportOrigin::Session(i) = editor.origin
+                        && let Some(report) = app.session.reports.get_mut(i)
+                    {
+                        report.text = editor.report.text.clone();
+                        report.name = editor.report.name.clone();
+                        report.fallback_name = Some(editor.report.fallback_name.clone());
+                        report.baseline = editor.report.baseline.clone();
+                        report.git_origin = editor.report.git_origin.clone();
                     }
                 }
             }
@@ -1434,12 +1463,12 @@ fn start_checkout(load: &mut LoadFlow, s: &Strings) {
 /// into files, and let the flow push. The lookup is the only part that has to
 /// live here; the validation and the push are shared with the terminal UI.
 fn start_save(save: &mut SaveFlow, app: &mut GuiApp) {
-    let Some(flow) = save.flow.as_ref() else {
+    let Some(flow) = save.flow.as_mut() else {
         return;
     };
     let payload = match &flow.source {
         SaveSource::Workspace { root, .. } => CoreSaveFlow::workspace_payload(root, &app.strings),
-        SaveSource::Collection { ci } => match app.session.collections.get(*ci) {
+        SaveSource::Collection { ci } => match app.session.collections.get_mut(*ci) {
             Some(col) => flow.collection_payload(col, save.env.as_ref(), &app.strings),
             None => Err(app.strings.git_save_source_gone.to_string()),
         },
@@ -1595,7 +1624,9 @@ fn finish_loaded_report(
         .reports
         .push(crate::persistence::PersistedReport {
             name: report.name.clone(),
+            fallback_name: Some(report.fallback_name.clone()),
             text: report.text.clone(),
+            baseline: report.baseline.clone(),
             path: None,
             git_origin: Some(origin),
             workspace_root: None,
@@ -2010,6 +2041,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn report_push_completion_keeps_newer_edits_dirty_and_persists_saved_snapshot() {
+        let mut app = GuiApp::for_test(Session::default());
+        let mut report = crate::report::Report::from_text("report", "REQUEST original\n");
+        report.set_text("REQUEST sent\n");
+        app.session
+            .reports
+            .push(crate::persistence::PersistedReport::from_report(&report));
+        app.open_report_editor(
+            super::super::report_editor::ReportOrigin::Session(0),
+            report,
+        );
+        let mut save = SaveFlow::new(SaveTarget::Report);
+        save.ensure_initialized(&app);
+        let flow = save.flow.as_mut().unwrap();
+        flow.submitted_files = flow.report_payload(&app.report_editor.as_ref().unwrap().report);
+        app.report_editor
+            .as_mut()
+            .unwrap()
+            .report
+            .set_text("REQUEST newer\n");
+
+        assert!(save.finish_save(&mut app, "saved-commit"));
+        let report = &app.report_editor.as_ref().unwrap().report;
+        assert_eq!(report.baseline.as_deref(), Some("REQUEST sent\n"));
+        assert!(report.dirty);
+        let mut restored = app.session.reports[0].clone().into_report();
+        assert_eq!(restored.text, "REQUEST newer\n");
+        assert!(restored.dirty);
+        restored.set_text("REQUEST sent\n");
+        assert!(!restored.dirty);
+    }
+
     /// The workspace path: the filter decides what is downloaded, and the
     /// result waits on the "keep or save" step instead of opening straight away.
     #[test]
@@ -2220,6 +2284,31 @@ mod tests {
         assert!(!flow.submit_paths(&s));
         assert_eq!(save.step(), SaveStep::ChoosePaths, "the user stays put");
         assert!(save.error().is_some());
+    }
+
+    #[test]
+    fn async_collection_save_completion_tracks_identity_and_submitted_source() {
+        let mut app = GuiApp::for_test(session_with_collection());
+        let mut save = SaveFlow::new(SaveTarget::Collection(0));
+        save.ensure_initialized(&app);
+        let flow = save.flow.as_mut().unwrap();
+        let files = flow
+            .collection_payload(&mut app.session.collections[0], None, &app.strings)
+            .unwrap();
+        let sent = files[0].1.clone();
+        flow.submitted_files = files;
+        app.session.collections[0].entries[0].url = "https://example.com/newer".into();
+        app.session
+            .collections
+            .insert(0, Collection::new("other".into(), vec![]));
+
+        assert!(save.finish_save(&mut app, "saved"));
+        assert!(app.session.collections[0].git_origin.is_none());
+        let entry = &app.session.collections[1].entries[0];
+        assert!(sent.contains(entry.baseline.as_deref().unwrap()));
+        assert!(entry.modified);
+        assert!(!entry.user_added);
+        assert!(!app.session.collections[1].structure_modified);
     }
 
     /// The whole save path against a real repository: connect, choose the path

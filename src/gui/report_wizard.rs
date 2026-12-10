@@ -953,12 +953,7 @@ fn build_envs(
         }
     };
 
-    let choices: Vec<String> = app
-        .session
-        .global_envs
-        .iter()
-        .map(|e| e.name.clone())
-        .collect();
+    let choices = app.session.report_environment_names();
     let mut snapshots = discover_snapshots(flow, report_path);
     for e in &entries {
         if e.file && !e.name.trim().is_empty() && !snapshots.iter().any(|s| s == &e.name) {

@@ -578,7 +578,7 @@ impl State {
                 entries: &[],
                 helpers: &[],
                 base_vars: HashMap::new(),
-                named_envs: HashMap::new(),
+                named_envs: Default::default(),
                 root: None,
                 runner: &runner,
                 strings: crate::i18n::Strings::english(),

@@ -62,8 +62,13 @@ pub enum ResponseSection {
 
 /// A modal dialog currently shown over the main UI.
 pub enum Dialog {
+    Changes(Box<super::changes::Changes>),
+    AllChanges,
     /// Rename a request or collection tab.
-    Rename { target: RenameTarget, text: String },
+    Rename {
+        target: RenameTarget,
+        text: String,
+    },
     /// Naming the parameter a right-clicked request field is being extracted
     /// into. Carries where the text came from so the edit can be re-checked
     /// against the request as it stands when the dialog is answered.
@@ -82,15 +87,25 @@ pub enum Dialog {
     /// The theme editor.
     Theme(Box<super::menu::ThemeEditState>),
     /// Simple text prompt (base URL, new env name, …).
-    Prompt { kind: PromptKind, text: String },
+    Prompt {
+        kind: PromptKind,
+        text: String,
+    },
+    Environment(super::environments::EnvAction),
     /// Closing a Workspace tab whose folder PaperBoy downloaded from git into
     /// a throwaway directory: keep the folder (so the tab can be reopened
     /// later) or delete it now? Never shown for a folder the user picked
     /// themselves — the app must never delete one of those.
-    CloseGitWorkspace { ci: usize, root: std::path::PathBuf },
-    /// Quitting while some request edits exist only in memory. Confirming
+    CloseGitWorkspace {
+        ci: usize,
+        root: std::path::PathBuf,
+    },
+    /// Quitting while edits, report results or runs exist only in memory. Confirming
     /// closes the window for real; cancelling leaves everything as it was.
-    UnsavedQuit { count: usize, tabs: String },
+    UnsavedQuit {
+        count: usize,
+        tabs: String,
+    },
     /// Closing a tab that is holding request edits with nowhere on disk to go.
     UnsavedCloseTab {
         ci: usize,
@@ -108,7 +123,10 @@ pub enum Dialog {
     /// `replace` is set once Export was pressed on a name that already exists:
     /// the dialog then says so and its button replaces the file — a second,
     /// deliberate press — until the name is changed.
-    ExportResults { path: String, replace: bool },
+    ExportResults {
+        path: String,
+        replace: bool,
+    },
     /// A restored Workspace tab's downloaded folder has vanished since the
     /// last session (typically `/tmp` swept between restarts). Offers to
     /// redownload it, pinned to the exact commit it recorded.
@@ -129,7 +147,11 @@ pub enum Dialog {
     /// `confirm_on_delete_request` preference; the delete itself stays undoable,
     /// so the prompt is a guard against a stray keypress, not a point of no
     /// return. `idx` is the entry's position in `collections[ci].entries`.
-    ConfirmDeleteRequest { ci: usize, idx: usize, name: String },
+    ConfirmDeleteRequest {
+        ci: usize,
+        idx: usize,
+        name: String,
+    },
     /// Confirm deleting a workspace file or folder *from disk*.
     ///
     /// Always shown — it deliberately ignores the `confirm_on_delete_request`
@@ -237,7 +259,7 @@ pub enum PromptKind {
 /// refreshed from the entry when you switch entry/representation or return to
 /// the Code tab, but is otherwise the source of truth while you edit it (so
 /// keystrokes are never clobbered by a re-render of the canonical text).
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CodeEdit {
     pub buf: String,
     /// `(collection index, entry index, showing Hurl)` the buffer reflects, or
@@ -297,6 +319,8 @@ pub struct GuiApp {
     /// row that was clicked is nowhere near the panel that ends up holding it.
     /// Cleared once the panel has had its chance to honour it.
     pub reveal_env: Option<u64>,
+    /// The environment last edited/clicked, which need not be active for requests.
+    pub env_save_target: Option<u64>,
     /// Set when the Requests list's selection was moved by the keyboard, asking
     /// the next render to scroll the newly selected row into view. One-shot:
     /// cleared the frame the list honours it, so a later manual scroll isn't
@@ -362,11 +386,16 @@ pub struct GuiApp {
 /// the window/taskbar icon and the status-bar badge.
 pub(super) const LOGO_PNG: &[u8] = include_bytes!("../../assets/paperboy_logo.png");
 
+#[cfg(target_os = "macos")]
+const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/paperboy_macos_icon.png");
+#[cfg(not(target_os = "macos"))]
+const APP_ICON_PNG: &[u8] = LOGO_PNG;
+
 /// Decode the embedded logo into an `egui::IconData` for the window/taskbar
 /// icon. Returns `None` if decoding fails (we then fall back to the platform
 /// default rather than refusing to launch).
 pub fn load_app_icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory(LOGO_PNG).ok()?.to_rgba8();
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
     let (width, height) = img.dimensions();
     Some(egui::IconData {
         rgba: img.into_raw(),
@@ -437,6 +466,7 @@ impl GuiApp {
             vars_reveal: false,
             env_panel_tab: EnvPanelTab::default(),
             reveal_env: None,
+            env_save_target: None,
             reveal_selected: false,
             env_query: String::new(),
             dialog: None,
@@ -479,6 +509,7 @@ impl GuiApp {
             vars_reveal: false,
             env_panel_tab: EnvPanelTab::default(),
             reveal_env: None,
+            env_save_target: None,
             reveal_selected: false,
             env_query: String::new(),
             dialog: None,
@@ -767,7 +798,7 @@ impl GuiApp {
         // A report edited and then navigated away from comes back as it was
         // left. The caller has just read the file off disk (every path here
         // does), which is the older of the two by definition.
-        let report = match report
+        let mut report = match report
             .path
             .as_ref()
             .and_then(|p| self.report_pending.remove(p))
@@ -775,6 +806,18 @@ impl GuiApp {
             Some(parked) => parked,
             None => report,
         };
+        // PersistedReport reconstructs a fresh id. An unsaved session report
+        // still owns the run parked when its previous editor was closed.
+        if report.path.is_none()
+            && let ReportOrigin::Session(index) = origin
+            && let Some(location) = self
+                .report_runs
+                .values()
+                .filter_map(|r| r.location.as_ref())
+                .find(|l| l.session_index == Some(index) && l.report.path.is_none())
+        {
+            report.id = location.report.id;
+        }
         let mut ed = report_editor::ReportEditor::new(origin, report);
         if let Some(h) = self.session.gui.report_diag_height {
             ed.diag_h = h;
@@ -789,7 +832,16 @@ impl GuiApp {
             ed.summary_h = h;
         }
         // And this report takes back its own run.
-        if let Some(parked) = self.report_runs.remove(&ed.run_key()) {
+        // A source can be saved from the changes overview while its result is
+        // parked. Its new path need not be the key it was parked under.
+        let key = self.report_runs.iter().find_map(|(key, parked)| {
+            (*key == ed.run_key() || parked.location.as_ref().is_some_and(|l| {
+                ed.report.path.is_some() && l.report.path == ed.report.path
+                    || matches!(ed.origin, ReportOrigin::Session(i) if l.session_index == Some(i))
+            }))
+            .then(|| key.clone())
+        });
+        if let Some(parked) = key.and_then(|key| self.report_runs.remove(&key)) {
             ed.adopt_run(parked);
         }
         self.report_editor = Some(ed);
@@ -1208,7 +1260,6 @@ impl GuiApp {
         panel: Focus,
         add_contents: impl FnOnce(&mut GuiApp, &mut egui::Ui) -> R,
     ) -> R {
-        let stroke = self.focus_stroke(panel);
         // Register a background click-sense over the whole panel *before* its
         // contents, so it sits behind the interior widgets: a click on empty
         // space focuses the panel, but a click that lands on a list row, button
@@ -1217,6 +1268,13 @@ impl GuiApp {
         // background must be registered first).
         let bg_id = ui.id().with(("panel_bg", panel));
         let bg = ui.interact(ui.max_rect(), bg_id, egui::Sense::click());
+        // Children own the click, but typing in a field must also make this
+        // the target of panel-level shortcuts. Let child actions override it.
+        if bg.contains_pointer() && ui.input(|i| i.pointer.any_pressed()) && !self.dialog_is_open()
+        {
+            self.focus = panel;
+        }
+        let stroke = self.focus_stroke(panel);
         let frame = egui::Frame::new()
             .stroke(stroke)
             .fill(self.theme.panel)
@@ -1296,8 +1354,13 @@ impl GuiApp {
         }
         // Ctrl+Shift+S is Save As: the same target, but always asking where.
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) {
-            let kind = super::menu::active_save_kind(self);
-            super::menu::save_via_picker(self, kind);
+            if let Some(kind) = super::menu::active_save_kind(self) {
+                super::menu::save_via_picker(self, kind);
+            } else {
+                self.session.status = Some(crate::i18n::Status::Error(
+                    self.strings.gui_nothing_to_save.into(),
+                ));
+            }
         }
         // Ctrl+W closes the active tab.
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) {
@@ -1627,7 +1690,7 @@ impl GuiApp {
                     .load_texture("paperboy_logo", img, egui::TextureOptions::LINEAR)
             });
             let h = ui.text_style_height(&egui::TextStyle::Body);
-            ui.add(egui::Image::new((logo.id(), egui::vec2(h, h))));
+            ui.add(egui::Image::new((logo.id(), egui::vec2(h, h))).corner_radius(h * 0.22));
             ui.add_space(4.0);
             // An import that was sent to the background reports from here, and
             // clicking it is the way back to the dialog. Computed before the
@@ -1760,6 +1823,12 @@ impl GuiApp {
         self.handle_global_keys(&ctx);
         self.intercept_close(&ctx);
 
+        // Local editors also inspect raw keyboard events (outside the global
+        // shortcut handler). Keep those events for the review modal, so Undo,
+        // Delete and typing cannot mutate a document behind its sheet.
+        let review_events = matches!(self.dialog, Some(Dialog::Changes(_) | Dialog::AllChanges))
+            .then(|| ctx.input_mut(|i| std::mem::take(&mut i.events)));
+
         // egui 0.35: the app is handed a root `Ui` and every region is an
         // `egui::Panel` nested into it (outermost added first, CentralPanel
         // last). `.resizable(true)` panels get native drag-to-resize handles —
@@ -1877,6 +1946,9 @@ impl GuiApp {
         self.layout_dirty = dirty;
         self.record_layout(&ctx, root_size);
 
+        if let Some(events) = review_events {
+            ctx.input_mut(|i| i.events = events);
+        }
         menu::show_dialog(self, &ctx);
         remote::show(self, &ctx);
         postman::show(self, &ctx);
@@ -1891,7 +1963,42 @@ impl GuiApp {
         report_id_clashes(&ctx);
     }
 
-    /// Refuse a window close that would silently discard request edits, and put
+    pub(super) fn reports_lost_on_exit(&self) -> Vec<(super::report_run::RunKey, String, bool)> {
+        let mut reports = Vec::new();
+        let label = |report: &crate::report::Report| {
+            report.path.as_ref().map_or_else(
+                || report.name.clone(),
+                |path| format!("{} ({})", report.name, path.display()),
+            )
+        };
+        let active = self.report_editor.as_ref().map(|ed| ed.run_key());
+        if let Some(ed) = &self.report_editor
+            && (ed.is_running() || ed.result.is_some() && !ed.results_exported)
+        {
+            reports.push((ed.run_key(), label(&ed.report), ed.is_running()));
+        }
+        for (key, run) in &self.report_runs {
+            if Some(key) != active.as_ref()
+                && (run.run.is_some() || run.result.is_some() && !run.results_exported)
+            {
+                let name = run
+                    .location
+                    .as_ref()
+                    .map(|l| label(&l.report))
+                    .unwrap_or_else(|| match key {
+                        super::report_run::RunKey::Path(path) => path.display().to_string(),
+                        super::report_run::RunKey::Id(id) => {
+                            format!("{} #{id}", self.strings.gui_reports)
+                        }
+                    });
+                reports.push((key.clone(), name, run.run.is_some()));
+            }
+        }
+        reports.sort_by(|a, b| a.1.cmp(&b.1));
+        reports
+    }
+
+    /// Refuse a window close that would silently discard edits or report output, and put
     /// the warning up instead.
     ///
     /// The window manager's close is a *request*: `CancelClose` withdraws it for
@@ -1911,7 +2018,10 @@ impl GuiApp {
             .iter()
             .map(|c| c.edits_lost_on_exit())
             .sum();
-        if count == 0 {
+        if count == 0
+            && !self.session.has_temporary_secret_edits()
+            && self.reports_lost_on_exit().is_empty()
+        {
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2413,6 +2523,141 @@ mod tests {
         assert!(app.dialog.is_none());
     }
 
+    #[test]
+    fn quitting_checks_read_unexported_results_and_background_runs() {
+        use crate::gui::report_editor::ReportOrigin;
+        use crate::report::model::ReportResult;
+        let mut app = GuiApp::for_test(Session::default());
+        let report = crate::report::Report::from_text("finished", "REQUEST test\n");
+        app.open_report_editor(ReportOrigin::Workspace, report);
+        let ed = app.report_editor.as_mut().unwrap();
+        ed.result = Some(ReportResult::default());
+        ed.report.mark_saved();
+        ed.ready = None;
+        assert_eq!(
+            app.reports_lost_on_exit().len(),
+            1,
+            "read and script-saved is not exported"
+        );
+        app.close_report_editor();
+        assert_eq!(
+            app.reports_lost_on_exit().len(),
+            1,
+            "parked output is protected"
+        );
+        app.report_runs
+            .values_mut()
+            .next()
+            .unwrap()
+            .results_exported = true;
+        assert!(app.reports_lost_on_exit().is_empty());
+
+        let report = crate::report::Report::from_text("running", "REQUEST test\n");
+        app.open_report_editor(ReportOrigin::Workspace, report);
+        let (handle, _tx) = crate::gui::report_run::test_handle();
+        app.report_editor.as_mut().unwrap().run = Some(handle);
+        app.close_report_editor();
+        assert!(app.reports_lost_on_exit()[0].2);
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let out = ctx.run_ui(input, |ui| app.intercept_close(ui.ctx()));
+        assert!(
+            out.viewport_output
+                .values()
+                .any(|v| v.commands.contains(&egui::ViewportCommand::CancelClose))
+        );
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::UnsavedQuit { count: 0, .. })
+        ));
+        assert!(app.report_runs.values().any(|r| r.run.is_some()));
+    }
+
+    #[test]
+    fn saving_from_the_environment_panel_targets_the_edited_not_bound_environment() {
+        let mut app = GuiApp::for_test(Session::default());
+        let (bound, _) = crate::environment::parse_vars_pending("bound".into(), "A=old");
+        let (edited, _) = crate::environment::parse_vars_pending("edited".into(), "B=new");
+        let id = edited.id;
+        app.session.collections[0].env_id = Some(bound.id);
+        app.session.global_envs.extend([bound, edited]);
+        app.open_report_editor(
+            crate::gui::report_editor::ReportOrigin::Workspace,
+            crate::report::Report::from_text("report", "REQUEST test\n"),
+        );
+        app.env_save_target = Some(id);
+        app.focus = Focus::GlobalEnv;
+        let ctx = egui::Context::default();
+        for modifiers in [Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT] {
+            app.pending_pick = None;
+            press(&mut app, &ctx, Key::S, modifiers);
+            assert!(matches!(app.pending_pick.as_ref().and_then(|p| p.action()),
+                Some(super::super::menu::PickAction::Save(SaveKind::Environment(target))) if *target == id));
+        }
+        app.pending_pick = None;
+        app.session.global_envs.clear();
+        press(&mut app, &ctx, Key::S, Modifiers::COMMAND);
+        assert!(
+            app.pending_pick.is_none(),
+            "an empty environment panel must not save a report"
+        );
+        assert!(matches!(
+            app.session.status,
+            Some(crate::i18n::Status::Error(_))
+        ));
+    }
+
+    #[test]
+    fn clicking_a_child_field_changes_the_save_target_panel() {
+        let mut app = GuiApp::for_test(Session::default());
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let mut rect = egui::Rect::NOTHING;
+        let mut draw = |app: &mut GuiApp, panel, events| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 300.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.panel_frame(ui, panel, |_app, ui| {
+                        rect = ui.text_edit_singleline(&mut text).rect;
+                    });
+                },
+            );
+            rect
+        };
+        for panel in [Focus::GlobalEnv, Focus::Main] {
+            let pos = draw(&mut app, panel, vec![]).center();
+            for pressed in [true, false] {
+                draw(
+                    &mut app,
+                    panel,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert_eq!(app.focus, panel);
+        }
+    }
+
     // --- Keyboard for the Requests panel, Ctrl+Z undo, and the F1 overlay. ---
 
     fn req(title: &str) -> crate::hurl::HurlEntry {
@@ -2671,7 +2916,7 @@ mod report_run_persistence_tests {
     }
 
     fn report(name: &str) -> Report {
-        let mut r = Report::scratch(name);
+        let mut r = Report::from_text(name, crate::report::report::SCRATCH_TEMPLATE);
         r.path = Some(std::path::PathBuf::from(format!("/tmp/{name}.trail")));
         r
     }

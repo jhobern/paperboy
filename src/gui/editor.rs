@@ -225,6 +225,13 @@ fn apply_code_edit(
     text: &str,
 ) -> bool {
     if show_hurl {
+        if let Some(error) = crate::hurl::parse_hurl_error(text) {
+            // The recovery parser preserves malformed text as an unreadable
+            // entry. That is useful on load, but applying it mid-keystroke
+            // would replace this editor with the unreadable-request view.
+            code_edit.error = Some(error);
+            return false;
+        }
         let entries = crate::hurl::parse_hurl(text);
         if entries.len() == 1 {
             let mut parsed = entries.into_iter().next().unwrap();
@@ -324,12 +331,9 @@ fn draw_code_section(
     // A fixed-height editor that fills the panel (not shrink-wrapped to its
     // text), leaving room below for the legend and any parse error.
     let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
-    let reserved = 44.0
-        + if app.code_edit.error.is_some() {
-            24.0
-        } else {
-            0.0
-        };
+    // Keep room for an error even while valid, so incomplete syntax doesn't
+    // resize the editor as the user types.
+    let reserved = 68.0;
     let editor_h = (ui.available_height() - reserved).max(row_h * 6.0);
     let rows = (editor_h / row_h).floor().max(6.0) as usize;
 
@@ -2038,6 +2042,69 @@ mod tests {
     }
 
     #[test]
+    fn wrapping_a_file_variable_keeps_invalid_drafts_out_of_the_live_entry() {
+        let strings = Strings::for_language(&Language::English);
+        let mut session = session_with_entry();
+        let mut code = super::super::app::CodeEdit::default();
+        let source = |value: &str| {
+            format!(
+                "POST https://example.test/upload\n[Multipart]\nfront_side_file: file,{value}; image/jpeg\n"
+            )
+        };
+        let initial = source("DFA_FILE");
+        assert!(apply_code_edit(
+            &mut session,
+            &mut code,
+            &strings,
+            0,
+            0,
+            true,
+            &initial
+        ));
+        session.collections[0].entries[0].baseline = Some(initial.clone());
+        session.collections[0].entries[0].uid = 42;
+        // Wrapping either end first passes through incomplete Hurl templates.
+        for value in ["{{DFA_FILE", "{{DFA_FILE}", "DFA_FILE}", "DFA_FILE}}"] {
+            code.buf = source(value);
+            let draft = code.buf.clone();
+            assert!(crate::hurl::parse_hurl_error(&draft).is_some(), "{value}");
+            assert!(!apply_code_edit(
+                &mut session,
+                &mut code,
+                &strings,
+                0,
+                0,
+                true,
+                &draft
+            ));
+            assert_eq!(code.buf, draft);
+            assert!(code.error.is_some());
+            let entry = &session.collections[0].entries[0];
+            assert!(!entry.is_unreadable(), "{value}");
+            assert_eq!(entry.form_fields[0].value, "DFA_FILE");
+            assert_eq!(entry.baseline.as_deref(), Some(initial.as_str()));
+            assert_eq!(entry.uid, 42);
+        }
+        code.buf = source("{{DFA_FILE}}");
+        let complete = code.buf.clone();
+        assert!(apply_code_edit(
+            &mut session,
+            &mut code,
+            &strings,
+            0,
+            0,
+            true,
+            &complete
+        ));
+        assert!(code.error.is_none());
+        assert_eq!(
+            session.collections[0].entries[0].form_fields[0].value,
+            "{{DFA_FILE}}"
+        );
+        assert_eq!(code.buf, complete);
+    }
+
+    #[test]
     fn editing_the_json_buffer_roundtrips_the_method_into_the_entry() {
         let strings = Strings::for_language(&Language::English);
         let mut session = session_with_entry();
@@ -3157,6 +3224,58 @@ mod computed_cell_undo_tests {
             app.session.status,
             Some(crate::i18n::Status::Error(_))
         ));
+    }
+
+    #[test]
+    fn ctrl_z_undoes_an_incomplete_file_template_without_leaving_the_code_editor() {
+        let mut app = app_with_rows(&[]);
+        app.session.collections[0].entries = crate::hurl::parse_hurl(
+            "POST https://example.test/upload\n[Multipart]\nfront_side_file: file,DFA_FILE; image/jpeg\n",
+        );
+        app.editor_section = EditorSection::Code;
+        app.show_hurl = true;
+        let source = app.session.collections[0].entries[0].to_hurl();
+        let mut h = Harness::new();
+        h.click_text(&mut app, &source);
+        let id = h.focused().expect("code editor focused");
+        let mut state = egui::TextEdit::load_state(&h.ctx, id).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(source.find("DFA_FILE").unwrap() + "DFA_FILE".len()),
+            )));
+        egui::TextEdit::store_state(&h.ctx, id, state);
+        h.settle(&mut app);
+        h.frame(&mut app, vec![egui::Event::Text("}".into())], 0.05);
+        h.settle(&mut app);
+        assert!(app.code_edit.buf.contains("DFA_FILE}"));
+        assert!(app.code_edit.error.is_some());
+        assert!(!app.session.collections[0].entries[0].is_unreadable());
+        assert_eq!(h.focused(), Some(id));
+
+        h.frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Default::default()
+                },
+            }],
+            0.05,
+        );
+        h.settle(&mut app);
+        assert_eq!(app.code_edit.buf, source);
+        assert!(app.code_edit.error.is_none());
+        assert_eq!(h.focused(), Some(id));
+        assert_eq!(
+            app.session.collections[0].entries[0].form_fields[0].value,
+            "DFA_FILE"
+        );
     }
 
     #[test]

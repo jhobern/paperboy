@@ -53,6 +53,9 @@ pub const CORRECT_COLUMN: &str = "Correct";
 /// its `NO_BASELINE`/`NO_CANDIDATE` siblings — these are report *data* written
 /// to shared files, not UI chrome, so they are not translated per UI language.
 pub const MATCH: &str = "Comparison matched baseline";
+/// Execution failures cannot establish equality, even if both sides produced
+/// the same empty cells. The original errors stay on the comparison pair.
+pub const FAILED: &str = "Comparison unavailable (execution failed)";
 /// `Result` value for a candidate row whose row key has no baseline sibling.
 pub const NO_BASELINE: &str = "no baseline";
 /// `Result` value for a baseline row whose row key produced no candidate.
@@ -373,6 +376,9 @@ pub(super) fn compute_result(
     cand: &ReportRow,
     exclude: &HashSet<String>,
 ) -> String {
+    if !cand.errors.is_empty() || baseline.is_some_and(|base| !base.errors.is_empty()) {
+        return FAILED.to_string();
+    }
     let Some(base) = baseline else {
         return NO_BASELINE.to_string();
     };
@@ -484,6 +490,31 @@ mod tests {
             baseline: baseline.iter().map(|s| s.to_string()).collect(),
             comparisons: comparisons.iter().map(|s| s.to_string()).collect(),
             baseline_show: show.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn execution_failures_never_count_as_matching_comparisons() {
+        for (base_failed, candidate_failed) in [(true, true), (true, false), (false, true)] {
+            let mut base = row(&["image.jpg"], "prod", &[("dfa.result", "")]);
+            let mut candidate = row(&["image.jpg"], "staging", &[("dfa.result", "")]);
+            let error = "Cache document_session: upload_document: file not found";
+            if base_failed {
+                base.errors.push(error.into());
+            }
+            if candidate_failed {
+                candidate.errors.push(error.into());
+            }
+            let mut result = ReportResult {
+                rows: vec![base, candidate],
+                ..Default::default()
+            };
+            apply(&mut result, &roles(&["prod"], &["staging"]));
+            assert_eq!(result.rows[0].cells[RESULT_COLUMN], FAILED);
+            assert_eq!(!result.rows[0].errors.is_empty(), candidate_failed);
+            assert_eq!(result.baseline_errors.contains_key(&0), base_failed);
+            assert!(crate::report::filter::row_failed(&result, 0));
+            assert!(!crate::report::filter::RowFacts::of(&result, 0).differs);
         }
     }
 

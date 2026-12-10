@@ -223,7 +223,7 @@ fn ident(i: &str) -> IResult<'_, String> {
 
 /// A double-quoted string with `\"`/`\\` escapes (any other `\x` keeps the
 /// backslash). Skips leading whitespace.
-fn string_lit(input: &str) -> IResult<'_, String> {
+pub(super) fn string_lit(input: &str) -> IResult<'_, String> {
     let (input, _) = multispace0(input)?;
     let (body, _) = char('"')(input)?;
     let mut out = String::new();

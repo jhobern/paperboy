@@ -18,6 +18,7 @@
 // alongside the partial ones.
 #![cfg_attr(not(feature = "tui"), allow(dead_code, unused_imports))]
 
+mod changes;
 mod cli;
 mod collection;
 mod env_panel;
