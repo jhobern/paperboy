@@ -100,6 +100,16 @@ for debugging, with logs and the GUI's eventual exit status in the terminal.
 Detached runs append diagnostics to `gui.log` beside `state.json` (normally
 `~/.config/paperboy/`; honours `PAPERBOY_STATE_DIR` and `XDG_CONFIG_HOME`).
 
+With `-g` or `-t` (terminal UI), `-c` and `-e` open their files in that UI
+instead of running headlessly: the collection opens in a tab (a tab already
+showing it is re-read, unless it has unsaved edits), every `-e` is loaded, and
+the first is made active on that tab. `{{ env:NAME }}` references resolve from
+the launching shell's environment:
+
+```sh
+API_KEY=secret paperboy -g -c api.hurl -e dev.vars
+```
+
 `--no-default-features` turns the terminal UI off and leaves the headless
 runner, which is the shape wanted for CI images and Docker containers: it drops
 40 dependencies and about a third of PaperBoy's own source, none of which a

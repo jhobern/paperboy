@@ -48,7 +48,10 @@ pub const DEFAULT_WINDOW: (f32, f32) = (1280.0, 820.0);
 pub const MIN_WINDOW: (f32, f32) = (760.0, 500.0);
 
 /// Launch the GUI. Blocks until the window is closed.
-fn run(ready_file: Option<std::path::PathBuf>) -> Result<(), String> {
+fn run(
+    ready_file: Option<std::path::PathBuf>,
+    startup: crate::session::StartupFiles,
+) -> Result<(), String> {
     // Best-effort: register a freedesktop launcher so Linux taskbars/docks show
     // the PaperBoy logo instead of a generic icon (see the function's docs).
     install_desktop_integration();
@@ -86,7 +89,10 @@ fn run(ready_file: Option<std::path::PathBuf>) -> Result<(), String> {
         "PaperBoy",
         native_options,
         Box::new(move |cc| {
-            let app = GuiApp::new(cc);
+            let mut app = GuiApp::new(cc);
+            if !startup.is_empty() {
+                app.open_startup_files(&startup)?;
+            }
             if let Some(path) = ready_file {
                 std::fs::File::create_new(path)?;
             }

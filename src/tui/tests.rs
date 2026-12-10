@@ -23260,6 +23260,48 @@ fn dry_run_no_warning_when_var_in_env() {
     );
 }
 
+#[test]
+fn startup_reload_of_a_collection_revalidates_restored_reports() {
+    let dir = std::env::temp_dir().join(format!("paperboy_tui_startup_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("api.hurl");
+    std::fs::write(&path, "# New\nGET http://example/new\n").unwrap();
+    let mut app = TuiApp::default();
+    let mut col = Collection::new(
+        "api".to_string(),
+        vec![HurlEntry {
+            title: "Old".to_string(),
+            method: "GET".to_string(),
+            url: "http://example/old".to_string(),
+            ..Default::default()
+        }],
+    );
+    col.path = Some(path.clone());
+    app.collections.push(col);
+    app.new_report_tab();
+    let idx = app.active_report_index().unwrap();
+    app.reports[idx]
+        .report
+        .set_text("# collection: api\nREPORT REQUEST New\n");
+    app.revalidate_report(idx);
+    let has_error = |app: &TuiApp| {
+        app.reports[idx]
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+    };
+    assert!(has_error(&app), "{:?}", app.reports[idx].diagnostics);
+
+    app.open_startup_files(&crate::session::StartupFiles {
+        collection: Some(path),
+        environments: Vec::new(),
+    })
+    .unwrap();
+
+    assert!(!has_error(&app), "{:?}", app.reports[idx].diagnostics);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `wrap_lines_with_marker` breaks an over-long line into several, ending every
 /// wrapped segment (but not the last) with the dim `↵` marker, and leaves lines
 /// that already fit untouched.

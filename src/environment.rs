@@ -356,7 +356,7 @@ pub fn is_same_source(
 /// tree walks relative to its root; File -> Load Environment returns absolute).
 /// A path that cannot be canonicalised - deleted since, or not yet written - is
 /// only equal to itself.
-fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub(crate) fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     a == b
         || match (a.canonicalize(), b.canonicalize()) {
             (Ok(a), Ok(b)) => a == b,

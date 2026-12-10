@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases before 0.1.2 predate this changelog and are not recorded here.
 
 
+## [0.11.0] - 2026-12-11
+
+### Added
+
+- `-t/--tui` flag. With `-g` or `-t`, `-c` and `-e` open the collection and
+  environments in that UI and activate the first environment on the collection's
+  tab, instead of running headlessly.
+
+### Changed
+
+- `-g -c` no longer runs the collection headlessly; it opens it in the GUI.
+  `-b` is rejected with `-g` or `-t`.
+
 ## [0.10.1] - 2026-12-10
 
 ### Fixed

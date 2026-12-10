@@ -4317,6 +4317,16 @@ impl TuiApp {
         persistence::save_state(&self.to_persisted());
     }
 
+    pub(crate) fn open_startup_files(
+        &mut self,
+        startup: &crate::session::StartupFiles,
+    ) -> Result<(), String> {
+        self.session.open_startup_files(startup)?;
+        (0..self.reports.len()).for_each(|i| self.revalidate_report(i));
+        self.save_state();
+        Ok(())
+    }
+
     /// Apply and persist the Default Request View submenu's highlighted
     /// index (0 = JSON, 1 = Hurl) — shared by every way of landing on a
     /// row (Up/Down/initial open), so hovering previews the setting live
