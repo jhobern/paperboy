@@ -182,6 +182,10 @@ pub(crate) type SaveFile = (String, String);
 /// The state machine behind the "save to git" wizard.
 pub(crate) struct SaveFlow {
     pub(crate) source: SaveSource,
+    /// Exact contents sent to the current push, retained so completion cannot
+    /// accidentally mark newer edits as saved.
+    pub(crate) submitted_files: Vec<SaveFile>,
+    pub(crate) submitted_collection: Option<crate::collection::CollectionSaveSnapshot>,
     /// The repo URL, prefilled from the remembered origin but editable.
     pub(crate) url: String,
     /// An optional access token. Never persisted anywhere.
@@ -323,6 +327,8 @@ impl SaveFlow {
             .unwrap_or(default_path);
         Self {
             source,
+            submitted_files: Vec::new(),
+            submitted_collection: None,
             url: origin.map(|o| o.repo_url.clone()).unwrap_or_default(),
             token: String::new(),
             path,
@@ -478,6 +484,7 @@ impl SaveFlow {
                 return false;
             }
         };
+        self.submitted_files = files.clone();
         self.busy = Some(Phase::Pushing);
         self.rx = Some(spawn_push(
             self.url.trim().to_string(),
@@ -570,14 +577,15 @@ impl SaveFlow {
     /// blank path serializes to something PaperBoy can't read back, so pushing
     /// it would put an unopenable file in the repo.
     pub(crate) fn collection_payload(
-        &self,
-        col: &Collection,
+        &mut self,
+        col: &mut Collection,
         env: Option<&Environment>,
         s: &Strings,
     ) -> Result<Vec<SaveFile>, String> {
         if let Some((req, field)) = col.first_empty_file_field() {
             return Err(crate::i18n::Status::SaveUnreadableEmptyFile { req, field }.text(s));
         }
+        self.submitted_collection = Some(col.save_snapshot());
         let mut files = vec![(self.path.trim().to_string(), col.to_hurl())];
         if self.include_env
             && let Some(env) = env
@@ -1094,8 +1102,9 @@ mod tests {
     #[test]
     fn a_collection_payload_carries_the_environment_only_when_asked() {
         let s = strings();
-        let col = collection("Orders", RefKind::Branch, "main");
+        let mut col = collection("Orders", RefKind::Branch, "main");
         let env = Environment {
+            source_baseline: None,
             id: 1,
             name: "Dev".to_string(),
             vars: Vec::new(),
@@ -1108,13 +1117,13 @@ mod tests {
             f.include_env,
             "an attached environment is offered by default"
         );
-        let files = f.collection_payload(&col, Some(&env), &s).unwrap();
+        let files = f.collection_payload(&mut col, Some(&env), &s).unwrap();
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].0, "api/orders.hurl");
         assert_eq!(files[1].0, "Dev.vars");
 
         f.include_env = false;
-        let files = f.collection_payload(&col, Some(&env), &s).unwrap();
+        let files = f.collection_payload(&mut col, Some(&env), &s).unwrap();
         assert_eq!(files.len(), 1);
     }
 
@@ -1142,9 +1151,9 @@ mod tests {
             "the collection really does have an unfilled file field"
         );
 
-        let f = SaveFlow::for_collection(0, &col, None);
+        let mut f = SaveFlow::for_collection(0, &col, None);
         assert!(
-            f.collection_payload(&col, None, &s).is_err(),
+            f.collection_payload(&mut col, None, &s).is_err(),
             "a collection PaperBoy could not reopen is refused"
         );
     }

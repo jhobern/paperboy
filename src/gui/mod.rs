@@ -9,6 +9,8 @@
 //! natively by egui rather than the hand-written plumbing the terminal UI needs.
 
 mod app;
+mod change_list;
+mod changes;
 mod curl;
 #[cfg(test)]
 mod dialog_style;
@@ -22,6 +24,7 @@ mod postman;
 mod probe;
 #[cfg(test)]
 mod probe_test_support;
+mod ready;
 mod remote;
 mod report_editor;
 mod report_run;

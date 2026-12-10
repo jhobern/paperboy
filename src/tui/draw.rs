@@ -4800,7 +4800,14 @@ pub(crate) fn draw_footer(f: &mut Frame, area: Rect, app: &TuiApp, s: &Strings, 
         _ => false,
     };
     if can_delete {
-        hint.push(format!("x {}", s.foot_close));
+        hint.push(format!(
+            "x {}",
+            if app.focus == Pane::GlobalEnv {
+                s.env_close
+            } else {
+                s.foot_close
+            }
+        ));
     }
     // Only shown while `y` would actually do something — the rest of the
     // footer is a fixed set of always-available shortcuts, but `y` copies
@@ -5109,6 +5116,11 @@ pub(crate) fn draw_overlay(f: &mut Frame, app: &mut TuiApp, s: &Strings, th: &Th
         return;
     }
     match app.overlay.as_ref().unwrap() {
+        Overlay::Changes(view) => super::changes::draw(f, view, s, th),
+        Overlay::ChangesMenu(sel) => {
+            let items = super::changes::menu_items(s);
+            draw_menu_popup(f, s.changes_view, &items, *sel, th, Some(app));
+        }
         Overlay::FileMenu(sel) => {
             let items = file_menu_items(s);
             draw_menu_popup(f, s.file_menu, &items, *sel, th, Some(app));
@@ -5228,6 +5240,8 @@ pub(crate) fn draw_overlay(f: &mut Frame, app: &mut TuiApp, s: &Strings, th: &Th
                     s.confirm_overwrite_q.replace("{f}", &name)
                 }
                 ConfirmAction::DeleteEnv(_) => s.env_delete_confirm.to_string(),
+                ConfirmAction::RefreshEnvVar(_, _) => s.env_refresh_override_confirm.to_string(),
+                ConfirmAction::ReloadEnvironment(_) => s.env_reload_edits_confirm.to_string(),
                 ConfirmAction::DeleteRequest => s.request_delete_confirm.to_string(),
                 ConfirmAction::RevertWorkspaceFile(_, path) => {
                     let name = path
@@ -5253,12 +5267,7 @@ pub(crate) fn draw_overlay(f: &mut Frame, app: &mut TuiApp, s: &Strings, th: &Th
                         .global_envs
                         .iter()
                         .find(|e| e.id == *env_id)
-                        .map(|e| {
-                            (
-                                e.name.clone(),
-                                e.vars.iter().filter(|v| v.user_added || v.modified).count(),
-                            )
-                        })
+                        .map(|e| (e.name.clone(), app.changed_env_count(e.id)))
                         .unwrap_or_default();
                     s.confirm_revert_env_q
                         .replace("{e}", &name)
@@ -6031,8 +6040,15 @@ pub(crate) fn draw_overlay(f: &mut Frame, app: &mut TuiApp, s: &Strings, th: &Th
                 let mark = if *checked { "[x]" } else { "[ ]" };
                 let fg = if *checked { th.pending } else { th.ok };
                 f.render_widget(
-                    Paragraph::new(format!("{mark} {}", s.env_still_secret))
-                        .style(Style::default().fg(fg)),
+                    Paragraph::new(format!(
+                        "{mark} {}",
+                        if *checked {
+                            s.env_still_secret
+                        } else {
+                            s.env_store_literal
+                        }
+                    ))
+                    .style(Style::default().fg(fg)),
                     area,
                 );
                 app.push_mouse_hit(

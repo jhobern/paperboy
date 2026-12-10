@@ -8,6 +8,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases before 0.1.2 predate this changelog and are not recorded here.
 
 
+## [0.10.1] - 2026-12-10
+
+### Fixed
+
+- Dry-run previews and live results include report columns from both conditional
+  branches, keeping ground-truth confusion matrices and timing summaries visible
+  before the run finishes. Column discovery does not execute either branch.
+
+## [0.10.0] - 2026-12-10
+
+### Added
+
+- Report fields support successive `jsonpath` operations to read JSON encoded
+  inside response strings, including `WITH` fields using `TRUTH` and `DETAIL`.
+  Each additional stage requires a JSON string; missing or invalid inputs and
+  unsupported suffixes retain the tolerant no-match behavior.
+- The GUI quit warning lists running reports and unexported results, including
+  background reports and results already read. Review a report before exiting,
+  cancel, or explicitly quit anyway; saving scripts is not treated as exporting.
+- GUI reports with unread results show a bell in the workspace tree and Reports
+  list. **Ready results** lists completed outputs and opens the exact result.
+  Only viewing that report's Results with the window focused marks it read.
+  This state lasts for the current session; it is not an OS Dock badge or history.
+- The GUI Edit menu offers **View all changes**, grouping pending collection,
+  environment and report edits, including parked workspace files. Review and
+  selectively revert individual items, keep editing, or save one complete file.
+  Temporary secret overrides remain masked and memory-only.
+- View source changes for requests, environments and reports in the terminal
+  and native interfaces, with individual-line selection, atomic selective
+  revert and undo. Comparisons use the version last loaded or saved, not
+  resolved request previews or Git history.
+- Environment and report source baselines survive session restoration.
+  Sessions without an original baseline explicitly report it as unavailable.
+- Refresh individual provider-backed environment values without reopening the
+  environment; the terminal's existing `r` action now refreshes successful
+  resolutions as well as retrying failures.
+
+### Changed
+
+- The macOS Dock icon uses rounded corners, transparent margins and a subtle
+  shadow to match native app icons. The in-app logo badge also has rounded corners.
+- Environment actions distinguish temporary secret overrides from persistent
+  literals and provider references. Closing an environment is named separately
+  from deleting its source file, and copying masked values states what is copied.
+
+### Fixed
+
+- Save and Save As target the environment being edited when its panel has focus,
+  opening the environment save dialog instead of saving a request or report.
+- Selecting either side of a balanced line replacement selects both sides;
+  reverting restores the original line instead of deleting its replacement
+  and leaving a second revert to do. Hovering either side highlights the pair
+  without moving the layout.
+- Source-review rows no longer shift the layout on hover or selection.
+  Environment headers and edited variables show their unsaved-change pencils;
+  variable pencils open the source review.
+- Failed report rows no longer claim "Comparison matched baseline" when both
+  sides produced empty results. Comparisons report execution failure and keep
+  the underlying baseline/candidate errors available.
+- Incomplete Hurl edits (including typing `{{variable}}` in a file field) no
+  longer replace the GUI Code editor with the malformed-request view or
+  resize its editing area; drafts stay intact until valid.
+- Reports discover unopened workspace environments in both interfaces. Pickers
+  and validation no longer require opening each environment first; live runs
+  resolve provider values only for environments they use, while previews do
+  not invoke providers. Ambiguous names and resolution failures are explicit.
+- Saving environment source no longer treats temporary secret overrides as
+  saved. Environment revert restores source values and variable membership.
+- Selective reverts preserve unrelated edits and reject stale selections or
+  invalid partial documents without applying them.
+
 ## [0.9.0] - 2026-11-23
 
 ### Added

@@ -645,6 +645,7 @@ impl TuiApp {
     fn activate_mouse_overlay_row(&mut self, row: usize) {
         match self.overlay.as_mut() {
             Some(Overlay::FileMenu(sel))
+            | Some(Overlay::ChangesMenu(sel))
             | Some(Overlay::FileLoadMenu(sel))
             | Some(Overlay::FileImportMenu(sel))
             | Some(Overlay::FileSaveMenu(sel))
@@ -1695,6 +1696,8 @@ impl TuiApp {
             return;
         };
         match overlay {
+            Overlay::ChangesMenu(sel) => self.changes_menu_key(key, sel),
+            Overlay::Changes(view) => self.changes_key(key, *view),
             Overlay::Help(tab) => self.help_key_handler(key, tab),
             Overlay::RemoteGit(w) => self.on_key_remote(w, key),
             Overlay::PostmanImport(w) => self.on_key_postman(w, key),
@@ -3129,6 +3132,7 @@ impl TuiApp {
             return;
         };
         clone.title = crate::collection::unique_entry_title(&col.entries, &clone.title);
+        clone.uid = 0;
         clone.user_added = true;
         clone.modified = true;
         // A copy has never been sent, so carrying the original's response over
@@ -4363,6 +4367,18 @@ impl TuiApp {
                 }
             }
             ConfirmAction::DeleteEnv(idx) => self.delete_global_env(idx),
+            ConfirmAction::RefreshEnvVar(env_id, index) => {
+                self.refresh_env_var(env_id, index);
+                self.overlay = Some(Overlay::EnvPopup(EnvPopupState::new(env_id)));
+            }
+            ConfirmAction::ReloadEnvironment(collision) => {
+                self.replace_environment_in_place(
+                    collision.existing_id,
+                    collision.new_env,
+                    collision.pending,
+                );
+                self.status = Some(Status::Loaded);
+            }
             ConfirmAction::DeleteRequest => self.delete_selected_request(),
             ConfirmAction::RevertRequest(ci, ei) => match self.revert_request_to_saved(ci, ei) {
                 Some(method) => self.status = Some(Status::RequestReverted(method)),
@@ -4538,7 +4554,7 @@ impl TuiApp {
             .global_envs
             .iter()
             .find(|e| e.id == env_id)
-            .is_some_and(|e| e.path.is_some() && e.vars.iter().any(|v| v.user_added || v.modified));
+            .is_some_and(|e| e.source_baseline().is_some() && e.has_local_changes());
         if !revertable {
             self.status = Some(Status::NothingToRevert);
             return;
@@ -4932,7 +4948,7 @@ impl TuiApp {
 
     /// Key handling for [`Overlay::EnvPopup`] — viewing/editing one Global
     /// Environment's variables (mirrors the shortcuts the old inline
-    /// Environment panel had: n=add var, r=reload failed, Enter=edit
+    /// Environment panel had: n=add var, r=refresh provider, Enter=edit
     /// secret/value, F2=rename the environment).
     fn on_key_env_popup(&mut self, mut popup: EnvPopupState, key: KeyEvent) {
         // Selection stays on the environment's rows: the capture group below
@@ -5860,13 +5876,14 @@ impl TuiApp {
                 self.overlay = Some(Overlay::FileMenu(sel.saturating_sub(1)));
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.overlay = Some(Overlay::FileMenu((sel + 1).min(2)));
+                self.overlay = Some(Overlay::FileMenu((sel + 1).min(3)));
             }
             KeyCode::Enter | KeyCode::Right => {
                 self.overlay = Some(match sel {
                     0 => Overlay::FileLoadMenu(0),
                     1 => Overlay::FileSaveMenu(0),
-                    _ => Overlay::FileImportMenu(0),
+                    2 => Overlay::FileImportMenu(0),
+                    _ => Overlay::ChangesMenu(0),
                 });
             }
             KeyCode::Char(c) => {
@@ -5874,7 +5891,8 @@ impl TuiApp {
                 match mnemonic_index(&file_menu_items(&s), c) {
                     Some(0) => self.overlay = Some(Overlay::FileLoadMenu(0)),
                     Some(1) => self.overlay = Some(Overlay::FileSaveMenu(0)),
-                    Some(_) => self.overlay = Some(Overlay::FileImportMenu(0)),
+                    Some(2) => self.overlay = Some(Overlay::FileImportMenu(0)),
+                    Some(_) => self.overlay = Some(Overlay::ChangesMenu(0)),
                     None => self.overlay = Some(Overlay::FileMenu(sel)),
                 }
             }

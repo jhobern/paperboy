@@ -2693,8 +2693,7 @@ impl TuiApp {
                 })));
             }
             crate::report::flow::ParamKind::Env => {
-                let options: Vec<String> =
-                    self.global_envs.iter().map(|e| e.name.clone()).collect();
+                let options = self.report_environment_names();
                 if options.is_empty() {
                     // Nothing is loaded to choose between. Typing a name by
                     // hand still works, and is the right answer for an
@@ -3843,7 +3842,7 @@ impl TuiApp {
             return;
         };
         let new_text = set_flow_columns_directive(&self.reports[idx].report.text, &spec);
-        self.reports[idx].report.text = new_text;
+        self.reports[idx].report.set_text(new_text);
         self.revalidate_report(idx);
         self.save_state();
         self.status = Some(Status::ReportColumnsApplied);
@@ -4551,7 +4550,7 @@ impl TuiApp {
         }
         // Environment names on a FOR … ENVS clause (always quoted).
         if let Some(partial) = env_name_partial(line) {
-            let envs = self.global_envs.iter().map(|e| e.name.clone());
+            let envs = self.report_environment_names().into_iter();
             return complete_name(&partial, envs, true);
         }
         None
@@ -6480,7 +6479,7 @@ fn binding_lines<'a>(app: &'a TuiApp, idx: usize, s: &'a Strings, th: &Theme) ->
             // Show the report's declared `# environment:` (if any), flagging one
             // that isn't currently loaded so the base-var source is obvious.
             if let Some(env) = rt.report.environment_ref() {
-                let loaded = app.global_envs.iter().any(|e| e.name == env);
+                let loaded = app.report_environment_names().contains(&env);
                 spans.push(Span::styled("  ·  ", Style::default().fg(th.dim)));
                 spans.push(Span::styled(
                     s.report_env_prefix,
@@ -6644,7 +6643,7 @@ fn draw_report_source(
         collection_resolves: app
             .resolve_bound_collection(&app.reports[idx].report)
             .is_some(),
-        loaded_envs: app.global_envs.iter().map(|e| e.name.clone()).collect(),
+        loaded_envs: app.report_environment_names().into_iter().collect(),
         request_names: app
             .resolve_bound_collection(&app.reports[idx].report)
             .map(|ci| {

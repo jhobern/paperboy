@@ -20,6 +20,7 @@ pub mod context;
 pub mod detail;
 pub mod dry_run;
 pub mod edit;
+pub mod environments;
 pub mod filter;
 pub mod flow;
 pub mod graph;

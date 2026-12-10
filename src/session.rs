@@ -157,6 +157,7 @@ pub struct Session {
 
     /// In-flight background work (drained by [`Session::poll`]).
     pub pending_env: Vec<Receiver<EnvUpdate>>,
+    pub pending_environment_reload: Option<(Environment, Vec<crate::environment::PendingSecret>)>,
     pub pending_captures: Vec<Receiver<CaptureUpdate>>,
     pub pending_batch_runs: Vec<Receiver<BatchRunUpdate>>,
 
@@ -266,6 +267,7 @@ impl Default for Session {
             global_envs: Vec::new(),
             response: Arc::new(Mutex::new(ApiResponse::default())),
             pending_env: Vec::new(),
+            pending_environment_reload: None,
             pending_captures: Vec::new(),
             pending_batch_runs: Vec::new(),
             custom_themes: Vec::new(),
@@ -329,9 +331,19 @@ impl Session {
 
     // ── Environments ──────────────────────────────────────────────────────
 
+    pub fn report_environment_names(&self) -> Vec<String> {
+        crate::report::environments::available_names(&self.collections, &self.global_envs)
+    }
+
     /// The environment used for substitution in collection `ci`.
     pub fn effective_env(&self, ci: usize) -> Option<Environment> {
         effective_env(&self.collections, &self.global_envs, ci)
+    }
+
+    pub fn has_temporary_secret_edits(&self) -> bool {
+        self.global_envs
+            .iter()
+            .any(|env| env.vars.iter().any(|v| v.has_runtime_override()))
     }
 
     /// Loaded environments that would define `keys` if activated on this tab
@@ -376,6 +388,13 @@ impl Session {
             .find(|e| crate::environment::is_same_source(e, path.as_deref(), git_origin.as_ref()))
         {
             let existing_id = existing.id;
+            if existing.has_local_changes() {
+                env.id = existing_id;
+                env.path = existing.path.clone();
+                env.git_origin = existing.git_origin.clone();
+                self.pending_environment_reload = Some((env, pending));
+                return None;
+            }
             let idx = self
                 .global_envs
                 .iter()
@@ -491,6 +510,7 @@ impl Session {
     /// Append a fresh empty Global Environment and return its id.
     pub fn add_environment(&mut self, name: impl Into<String>) -> u64 {
         let env = Environment {
+            source_baseline: None,
             id: crate::environment::next_env_id(),
             name: name.into(),
             vars: Vec::new(),
@@ -1486,7 +1506,8 @@ mod workspace_tests {
         s.collections[0].entries[0].mark_edited();
         assert!(s.collections[0].entries[0].modified);
 
-        let state = s.to_persisted();
+        let mut state = s.to_persisted();
+        state.tabs[0].trusted_source_baselines = false;
         let mut back = Session::default();
         back.apply_persisted(state);
         assert!(

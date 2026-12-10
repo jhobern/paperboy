@@ -33,8 +33,12 @@ pub enum ValueSource {
 }
 
 /// A single variable from a `.vars` file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EnvVar {
+    /// Unique resolution ticket, replaced on edits, refresh and snapshot undo.
+    pub resolution_id: u64,
+    /// A temporary secret edit, independent of changes to the persisted source.
+    pub runtime_override: bool,
     pub key: String,
     pub value: String,
     pub source: ValueSource,
@@ -45,7 +49,8 @@ pub struct EnvVar {
     /// The value as originally loaded (updated once a secret resolves). The
     /// "reset" action in the editor restores this.
     pub original_value: String,
-    /// `true` once the user has edited this value away from `original_value`.
+    /// Row marker: a source edit or temporary runtime override. Environments
+    /// reconcile it against their source baseline after mutations.
     pub modified: bool,
     /// `true` when the user added this variable by hand (rather than it coming
     /// from a loaded `.vars` file). Marked in the UI so its origin is clear; a
@@ -84,6 +89,8 @@ impl EnvVar {
     pub fn user(key: String, value: String) -> Self {
         let value = flatten_value(&value);
         EnvVar {
+            resolution_id: next_env_id(),
+            runtime_override: false,
             key,
             original_value: value.clone(),
             raw: value.clone(),
@@ -120,6 +127,7 @@ impl EnvVar {
     /// environment. Distinguished from still-`loading` (in flight) and
     /// `resolved` (succeeded) so the UI can offer to retry just this one entry
     /// instead of reloading the whole environment.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_failed(&self) -> bool {
         !self.loading
             && !self.resolved
@@ -129,17 +137,46 @@ impl EnvVar {
             )
     }
 
+    pub fn can_refresh(&self) -> bool {
+        !self.loading
+            && matches!(
+                self.source,
+                ValueSource::ProcessEnv | ValueSource::OnePassword | ValueSource::Ssm
+            )
+    }
+
+    pub fn has_runtime_override(&self) -> bool {
+        self.runtime_override
+    }
+
+    pub fn revert_runtime_override(&mut self, index: usize) -> Option<PendingSecret> {
+        if !self.runtime_override {
+            return None;
+        }
+        if self.original_value != self.raw {
+            self.value = self.original_value.clone();
+            self.runtime_override = false;
+            self.modified = false;
+            self.resolution_id = next_env_id();
+            return None;
+        }
+        self.reload(index)
+    }
+
     /// Re-attempt resolving this variable from its persisted `raw` token (e.g.
-    /// `{{ op://… }}` or `{{ env:NAME }}`), for a variable that previously
-    /// failed to load. A no-op (returns `None`) unless [`is_failed`](Self::is_failed).
+    /// `{{ op://… }}` or `{{ env:NAME }}`), whether resolution previously
+    /// succeeded or failed. Callers confirm before discarding runtime overrides.
     /// `{{ env:NAME }}` re-resolves immediately (it only reads the process
     /// environment); a provider reference is re-classified as `loading` and
     /// returned as a [`PendingSecret`] for the caller to resolve in the
     /// background via [`spawn_resolution`], exactly like a fresh file load.
     pub fn reload(&mut self, index: usize) -> Option<PendingSecret> {
-        if !self.is_failed() {
+        if !self.can_refresh() {
             return None;
         }
+        self.resolution_id = next_env_id();
+        self.runtime_override = false;
+        self.modified = false;
         let c = classify_raw(&self.raw);
         self.source = c.source;
         self.resolved = c.resolved;
@@ -148,7 +185,11 @@ impl EnvVar {
         if !self.modified {
             self.original_value = c.value;
         }
-        c.secret.map(|kind| PendingSecret { index, kind })
+        c.secret.map(|kind| PendingSecret {
+            index,
+            kind,
+            resolution_id: self.resolution_id,
+        })
     }
 
     /// The value to show in the UI: a fixed-width mask for secrets, otherwise
@@ -191,6 +232,10 @@ impl EnvVar {
         index: usize,
     ) -> Option<PendingSecret> {
         let v = flatten_value(&v);
+        if self.is_secret_source() && keep_secret && v == self.value {
+            return None;
+        }
+        self.resolution_id = next_env_id();
         self.modified = v != self.original_value;
         let was_secret_source = self.is_secret_source();
         let rewrite_raw = !was_secret_source || !keep_secret;
@@ -201,15 +246,26 @@ impl EnvVar {
             // displays (masked) and is used normally until the app exits.
             self.resolved = true;
             self.loading = false;
+            self.runtime_override = self.modified;
             return None;
         }
+        self.runtime_override = false;
         self.raw = v;
         let c = classify_raw(&self.raw);
         self.source = c.source;
         self.resolved = c.resolved;
         self.loading = c.loading;
+        if self.is_secret_source() {
+            // A new provider reference cannot inherit another source's
+            // resolved secret as its runtime reset target.
+            self.original_value = c.value.clone();
+        }
         self.value = c.value;
-        c.secret.map(|kind| PendingSecret { index, kind })
+        c.secret.map(|kind| PendingSecret {
+            index,
+            kind,
+            resolution_id: self.resolution_id,
+        })
     }
 }
 
@@ -218,8 +274,10 @@ impl EnvVar {
 /// owned by a single [`crate::collection::Collection`] — a collection instead
 /// holds an optional `env_id` referencing one of these by [`id`](Self::id),
 /// and any number of collections may link the same environment.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Environment {
+    /// Complete last-loaded/saved source, including entries since deleted.
+    pub source_baseline: Option<Vec<SourceVar>>,
     /// Unique id so background secret updates (and collection links) can be
     /// routed to this instance even as the global list is edited.
     pub id: u64,
@@ -231,6 +289,37 @@ pub struct Environment {
     /// Where the `.vars` file was loaded from in git, if it was (used to show
     /// the ⎇ icon in the Global Environments panel).
     pub git_origin: Option<crate::git_remote::GitOrigin>,
+}
+
+/// Only source text belongs in durable baselines, never resolved provider values.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceVar {
+    pub key: String,
+    pub raw: String,
+}
+
+pub fn sources_to_text(sources: &[SourceVar]) -> String {
+    sources
+        .iter()
+        .map(|v| format!("{}={}", v.key, v.raw))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Validate edited source before applying it; unlike file import, reject lines
+/// that would otherwise silently disappear. Preserve duplicate keys, empty
+/// literals and literal whitespace: these snapshots already contain canonical
+/// keys, and applying one diff must not normalize unrelated source values.
+pub fn parse_sources(text: &str) -> Result<Vec<SourceVar>, &'static str> {
+    let mut sources = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let (key, raw) = line.split_once('=').ok_or("Expected KEY=value")?;
+        sources.push(SourceVar {
+            key: key.to_string(),
+            raw: raw.to_string(),
+        });
+    }
+    Ok(sources)
 }
 
 /// Whether `env` was loaded from the very place a load of `path`/`git_origin`
@@ -276,14 +365,147 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 impl Environment {
+    /// Restore an in-memory undo snapshot without accepting jobs from either
+    /// the abandoned state or the earlier incarnation of the snapshot.
+    pub fn restore_snapshot(&mut self, mut snapshot: Environment) -> Vec<PendingSecret> {
+        snapshot.id = self.id;
+        let mut pending = Vec::new();
+        for (index, var) in snapshot.vars.iter_mut().enumerate() {
+            var.resolution_id = next_env_id();
+            if var.loading {
+                var.loading = false;
+                if let Some(p) = var.reload(index) {
+                    pending.push(p);
+                }
+            }
+        }
+        *self = snapshot;
+        self.refresh_change_flags();
+        pending
+    }
+    pub fn source_baseline(&self) -> Option<&[SourceVar]> {
+        self.source_baseline.as_deref()
+    }
+
+    pub fn source_snapshot(&self) -> Vec<SourceVar> {
+        self.vars
+            .iter()
+            .map(|v| SourceVar {
+                key: v.key.clone(),
+                raw: v.raw.clone(),
+            })
+            .collect()
+    }
+
+    pub fn has_source_changes(&self) -> bool {
+        self.source_baseline
+            .as_ref()
+            .is_none_or(|saved| *saved != self.source_snapshot())
+    }
+
+    pub fn has_local_changes(&self) -> bool {
+        self.has_source_changes() || self.vars.iter().any(EnvVar::has_runtime_override)
+    }
+
+    /// Row markers derive from durable sources and temporary overrides, never
+    /// from whether the most recent provider job succeeded.
+    pub fn refresh_change_flags(&mut self) {
+        let mut saved = self
+            .source_baseline
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .collect::<Vec<_>>();
+        for var in &mut self.vars {
+            let source = saved
+                .iter()
+                .position(|s| s.key == var.key)
+                .map(|i| saved.remove(i));
+            var.user_added = source.is_none();
+            var.modified = var.runtime_override || source.is_some_and(|s| s.raw != var.raw);
+        }
+    }
+
+    pub fn changed_var_count(&self) -> usize {
+        let mut saved = self
+            .source_baseline()
+            .unwrap_or_default()
+            .iter()
+            .collect::<Vec<_>>();
+        let mut changed = 0;
+        for var in &self.vars {
+            let source = saved
+                .iter()
+                .position(|s| s.key == var.key)
+                .map(|i| saved.remove(i));
+            changed +=
+                usize::from(var.has_runtime_override() || source.is_none_or(|s| s.raw != var.raw));
+        }
+        changed + saved.len()
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.mark_saved_sources(self.source_snapshot());
+    }
+
+    pub fn mark_saved_sources(&mut self, sources: Vec<SourceVar>) {
+        self.source_baseline = Some(sources);
+        self.refresh_change_flags();
+        for var in &mut self.vars {
+            if !var.has_runtime_override() && !var.modified && !var.user_added {
+                var.original_value = var.value.clone();
+            }
+        }
+    }
+
+    /// Replace source entries, retaining runtime state only for unchanged sources.
+    pub fn apply_sources(&mut self, sources: Vec<SourceVar>) -> Vec<PendingSecret> {
+        let mut old = std::mem::take(&mut self.vars);
+        let mut pending = Vec::new();
+        for (index, source) in sources.into_iter().enumerate() {
+            let var = if let Some(pos) = old
+                .iter()
+                .position(|v| v.key == source.key && v.raw == source.raw)
+            {
+                let mut var = old.remove(pos);
+                // A moved loading row's old index is no longer authoritative.
+                if var.loading {
+                    var.loading = false;
+                    if let Some(p) = var.reload(index) {
+                        pending.push(p);
+                    }
+                }
+                var
+            } else {
+                parse_var_pending(source.key, source.raw, index, &mut pending)
+            };
+            self.vars.push(var);
+        }
+        self.refresh_change_flags();
+        pending
+    }
+
+    pub fn revert_sources(&mut self) -> Vec<PendingSecret> {
+        match self.source_baseline.clone() {
+            Some(saved) => self.apply_sources(saved),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn revert_all(&mut self) -> Vec<PendingSecret> {
+        let mut pending = self.revert_sources();
+        for (index, var) in self.vars.iter_mut().enumerate() {
+            if let Some(p) = var.revert_runtime_override(index) {
+                pending.push(p);
+            }
+        }
+        self.refresh_change_flags();
+        pending
+    }
     /// Serialize back to `.vars` source text (`KEY=source` per line), using each
     /// variable's `raw` form so resolved secret values are never written to disk.
     pub fn to_vars_text(&self) -> String {
-        self.vars
-            .iter()
-            .map(|v| format!("{}={}", v.key, v.raw))
-            .collect::<Vec<_>>()
-            .join("\n")
+        sources_to_text(&self.source_snapshot())
     }
 
     /// Apply a background resolution result to the matching variable.
@@ -291,13 +513,17 @@ impl Environment {
         if update.env_id != self.id {
             return;
         }
-        if let Some(var) = self.vars.get_mut(update.index) {
+        if let Some(var) = self
+            .vars
+            .iter_mut()
+            .find(|v| v.resolution_id == update.resolution_id && v.loading)
+        {
             var.loading = false;
             match &update.value {
                 Some(v) => {
                     // Don't clobber a value the user edited while it was loading,
                     // but always record the resolved value as the reset target.
-                    if !var.modified {
+                    if !var.runtime_override {
                         var.value = v.clone();
                     }
                     var.original_value = v.clone();
@@ -306,19 +532,21 @@ impl Environment {
                 None => var.resolved = false,
             }
         }
+        self.refresh_change_flags();
     }
 }
 
 /// A secret reference awaiting background resolution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SecretKind {
     Op(String),
     Ssm(String),
 }
 
 /// A pending secret: which variable (by index) and how to resolve it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PendingSecret {
+    pub resolution_id: u64,
     pub index: usize,
     pub kind: SecretKind,
 }
@@ -326,7 +554,9 @@ pub struct PendingSecret {
 /// The result of resolving one pending secret in the background.
 #[derive(Debug, Clone)]
 pub struct EnvUpdate {
+    pub resolution_id: u64,
     pub env_id: u64,
+    #[allow(dead_code)] // Diagnostic position; the unique ticket routes moved rows.
     pub index: usize,
     /// `Some(value)` on success, `None` if the provider couldn't resolve it.
     pub value: Option<String>,
@@ -556,13 +786,14 @@ fn resolve_pending_batched(
     for p in &pending {
         if let SecretKind::Op(reference) = &p.kind {
             op_refs.push(reference.clone());
-            op_indices.push(p.index);
+            op_indices.push((p.index, p.resolution_id));
         }
     }
     if !op_refs.is_empty() {
         let values = resolver.resolve_op_batch(&op_refs);
-        for (index, value) in op_indices.into_iter().zip(values) {
+        for ((index, resolution_id), value) in op_indices.into_iter().zip(values) {
             env.apply_update(&EnvUpdate {
+                resolution_id,
                 env_id: env.id,
                 index,
                 value,
@@ -573,6 +804,7 @@ fn resolve_pending_batched(
         if let SecretKind::Ssm(name) = &p.kind {
             let value = resolver.resolve_ssm(name);
             env.apply_update(&EnvUpdate {
+                resolution_id: p.resolution_id,
                 env_id: env.id,
                 index: p.index,
                 value,
@@ -610,6 +842,14 @@ pub fn parse_vars_pending(name: String, content: &str) -> (Environment, Vec<Pend
 
     (
         Environment {
+            source_baseline: Some(
+                vars.iter()
+                    .map(|v| SourceVar {
+                        key: v.key.clone(),
+                        raw: v.raw.clone(),
+                    })
+                    .collect(),
+            ),
             id: next_env_id(),
             name,
             vars,
@@ -700,10 +940,17 @@ fn parse_var_pending(
     pending: &mut Vec<PendingSecret>,
 ) -> EnvVar {
     let c = classify_raw(&raw);
+    let resolution_id = next_env_id();
     if let Some(kind) = c.secret {
-        pending.push(PendingSecret { index, kind });
+        pending.push(PendingSecret {
+            index,
+            kind,
+            resolution_id,
+        });
     }
     EnvVar {
+        resolution_id,
+        runtime_override: false,
         key,
         original_value: c.value.clone(),
         value: c.value,
@@ -747,17 +994,20 @@ pub fn spawn_resolution_many(groups: Vec<PendingEnvSecrets>) -> Receiver<EnvUpda
                 match p.kind {
                     SecretKind::Op(reference) => {
                         op_refs.push(reference);
-                        op_targets.push((group.env_id, p.index));
+                        op_targets.push((group.env_id, p.index, p.resolution_id));
                     }
-                    SecretKind::Ssm(name) => ssm_targets.push((group.env_id, p.index, name)),
+                    SecretKind::Ssm(name) => {
+                        ssm_targets.push((group.env_id, p.index, p.resolution_id, name))
+                    }
                 }
             }
         }
         if !op_refs.is_empty() {
             let values = resolver.resolve_op_batch(&op_refs);
-            for ((env_id, index), value) in op_targets.into_iter().zip(values) {
+            for ((env_id, index, resolution_id), value) in op_targets.into_iter().zip(values) {
                 if tx
                     .send(EnvUpdate {
+                        resolution_id,
                         env_id,
                         index,
                         value,
@@ -768,10 +1018,11 @@ pub fn spawn_resolution_many(groups: Vec<PendingEnvSecrets>) -> Receiver<EnvUpda
                 }
             }
         }
-        for (env_id, index, name) in ssm_targets {
+        for (env_id, index, resolution_id, name) in ssm_targets {
             let value = resolver.resolve_ssm(&name);
             if tx
                 .send(EnvUpdate {
+                    resolution_id,
                     env_id,
                     index,
                     value,
@@ -808,18 +1059,19 @@ pub fn spawn_resolution(env_id: u64, pending: Vec<PendingSecret>) -> Receiver<En
             match &p.kind {
                 SecretKind::Op(reference) => {
                     op_refs.push(reference.clone());
-                    op_indices.push(p.index);
+                    op_indices.push((p.index, p.resolution_id));
                 }
                 SecretKind::Ssm(_) => rest.push(p),
             }
         }
         if !op_refs.is_empty() {
             let values = resolver.resolve_op_batch(&op_refs);
-            for (index, value) in op_indices.into_iter().zip(values) {
+            for ((index, resolution_id), value) in op_indices.into_iter().zip(values) {
                 // The receiver may have been dropped (e.g. environment
                 // reloaded); stop early in that case.
                 if tx
                     .send(EnvUpdate {
+                        resolution_id,
                         env_id,
                         index,
                         value,
@@ -837,6 +1089,7 @@ pub fn spawn_resolution(env_id: u64, pending: Vec<PendingSecret>) -> Receiver<En
             let value = resolver.resolve_ssm(name);
             if tx
                 .send(EnvUpdate {
+                    resolution_id: p.resolution_id,
                     env_id,
                     index: p.index,
                     value,
@@ -1130,6 +1383,7 @@ mod tests {
             }])
             .remove(0);
         env.apply_update(&EnvUpdate {
+            resolution_id: secret.resolution_id,
             env_id: env.id,
             index: secret.index,
             value,
@@ -1246,6 +1500,7 @@ mod tests {
         let idx = pending[0].index;
 
         env.apply_update(&EnvUpdate {
+            resolution_id: env.vars[idx].resolution_id,
             env_id: env.id,
             index: idx,
             value: Some("secret".into()),
@@ -1256,6 +1511,7 @@ mod tests {
 
         // An update for a different environment id is ignored.
         env.apply_update(&EnvUpdate {
+            resolution_id: env.vars[idx].resolution_id,
             env_id: env.id + 99,
             index: idx,
             value: Some("x".into()),
@@ -1285,7 +1541,7 @@ mod tests {
     }
 
     #[test]
-    fn resolution_sets_the_reset_target_and_keeps_user_edits() {
+    fn stale_resolution_cannot_change_a_runtime_override_or_its_reset_target() {
         let (mut env, pending) = parse_vars_pending("t".into(), "B={{ op://V/i/f }}");
         let idx = pending[0].index;
 
@@ -1293,25 +1549,175 @@ mod tests {
         env.vars[idx].set_user_value_secrecy("user-typed".into(), true, idx);
         assert!(env.vars[idx].modified);
 
-        // Resolution completes: it must not clobber the user's edit, but should
-        // record the resolved value as the reset target.
+        // The edit invalidates the job, including its reset target.
         env.apply_update(&EnvUpdate {
+            resolution_id: pending[0].resolution_id,
             env_id: env.id,
             index: idx,
             value: Some("real-secret".into()),
         });
         assert_eq!(env.vars[idx].value, "user-typed", "user edit is preserved");
         assert_eq!(
-            env.vars[idx].original_value, "real-secret",
-            "reset restores the resolved value"
+            env.vars[idx].original_value, "{{ op://V/i/f }}",
+            "stale jobs cannot update any runtime state"
         );
         assert!(env.vars[idx].resolved);
+    }
+
+    #[test]
+    fn source_baseline_reverts_deletions_renames_and_provider_reclassification() {
+        let (mut env, _) =
+            parse_vars_pending("test".into(), "A=one\nB={{ op://vault/item/field }}");
+        env.vars.remove(0);
+        env.vars[0].key = "RENAMED".into();
+        env.vars[0].set_user_value_secrecy("plain".into(), false, 0);
+        env.vars.push(EnvVar::user("NEW".into(), "value".into()));
+        assert!(env.has_source_changes());
+        let pending = env.revert_sources();
+        assert_eq!(env.to_vars_text(), "A=one\nB={{ op://vault/item/field }}");
+        assert!(!env.has_source_changes());
+        assert_eq!(env.vars[1].source, ValueSource::OnePassword);
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn saving_sources_preserves_temporary_secrets_and_their_reset_target() {
+        let (mut env, pending) = parse_vars_pending("test".into(), "TOKEN={{ ssm:/token }}");
+        env.apply_update(&EnvUpdate {
+            env_id: env.id,
+            index: 0,
+            resolution_id: pending[0].resolution_id,
+            value: Some("provider-secret".into()),
+        });
+        env.vars[0].set_user_value_secrecy("temporary-secret".into(), true, 0);
+        env.mark_saved();
+        assert!(!env.has_source_changes());
+        assert!(env.has_local_changes());
+        assert!(env.vars[0].has_runtime_override());
+        assert_eq!(env.vars[0].original_value, "provider-secret");
+        assert!(!sources_to_text(env.source_baseline().unwrap()).contains("secret"));
+        env.revert_all();
+        assert_eq!(env.vars[0].value, "provider-secret");
+        assert!(!env.has_local_changes());
+    }
+
+    #[test]
+    fn resolution_tickets_follow_moved_rows_and_reject_replaced_sources() {
+        let (mut env, pending) =
+            parse_vars_pending("test".into(), "A=literal\nTOKEN={{ ssm:/one }}");
+        env.vars.remove(0);
+        env.apply_update(&EnvUpdate {
+            env_id: env.id,
+            index: 1,
+            resolution_id: pending[0].resolution_id,
+            value: Some("one".into()),
+        });
+        assert_eq!(env.vars[0].value, "one");
+        let old = env.vars[0].reload(0).unwrap();
+        let new = env.vars[0]
+            .set_user_value_secrecy("{{ ssm:/two }}".into(), false, 0)
+            .unwrap();
+        env.apply_update(&EnvUpdate {
+            env_id: env.id,
+            index: 0,
+            resolution_id: old.resolution_id,
+            value: None,
+        });
+        assert!(env.vars[0].loading);
+        env.apply_update(&EnvUpdate {
+            env_id: env.id,
+            index: 0,
+            resolution_id: new.resolution_id,
+            value: Some("two".into()),
+        });
+        assert_eq!(env.vars[0].value, "two");
+    }
+
+    #[test]
+    fn accepting_an_unchanged_provider_reference_does_not_resolve_it() {
+        let (mut env, pending) = parse_vars_pending("test".into(), "TOKEN={{ ssm:/token }}");
+        let raw = env.vars[0].raw.clone();
+        env.vars[0].set_user_value_secrecy(raw, true, 0);
+        assert!(!env.vars[0].resolved);
+        assert!(env.vars[0].loading);
+        assert_eq!(env.vars[0].resolution_id, pending[0].resolution_id);
+        assert!(!env.vars[0].has_runtime_override());
+    }
+
+    #[test]
+    fn source_review_preserves_duplicate_keys_empty_values_and_unrelated_whitespace() {
+        let (mut env, _) = parse_vars_pending("test".into(), "A=first\nA=second\nEMPTY=\n=unnamed");
+        let baseline = sources_to_text(env.source_baseline().unwrap());
+        let sources = parse_sources(&baseline).unwrap();
+        assert_eq!(sources_to_text(&sources), baseline);
+        env.apply_sources(sources);
+        assert!(env.vars.iter().all(|v| !v.modified && !v.user_added));
+        assert_eq!(env.changed_var_count(), 0);
+        env.vars[0].set_user_value_secrecy("changed".into(), false, 0);
+        env.vars[2].set_user_value_secrecy("  significant whitespace  ".into(), false, 2);
+        let source = env.to_vars_text();
+        env.apply_sources(parse_sources(&source.replacen("A=changed", "A=first", 1)).unwrap());
+        assert_eq!(env.vars[2].raw, "  significant whitespace  ");
+        assert_eq!(env.vars[1].raw, "second");
+        assert!(!env.vars[0].modified);
+        assert!(!env.vars[1].modified);
+        assert!(env.vars[2].modified);
+        env.revert_sources();
+        assert_eq!(env.to_vars_text(), baseline);
+        assert_eq!(env.changed_var_count(), 0);
+        env.mark_saved();
+        assert!(env.vars.iter().all(|v| !v.modified && !v.user_added));
+        assert!(parse_sources("A=valid\ninvalid line").is_err());
+    }
+
+    #[test]
+    fn provider_runtime_actions_preserve_source_change_markers() {
+        let (mut env, _) = parse_vars_pending("test".into(), "TOKEN={{ ssm:/old }}");
+        let baseline = env.source_baseline.clone();
+        let pending = env.vars[0]
+            .set_user_value_secrecy("{{ ssm:/new }}".into(), false, 0)
+            .unwrap();
+        env.apply_update(&EnvUpdate {
+            env_id: env.id,
+            index: 0,
+            resolution_id: pending.resolution_id,
+            value: Some("new-secret".into()),
+        });
+        env.vars[0].set_user_value_secrecy("temporary".into(), true, 0);
+        env.vars[0].revert_runtime_override(0);
+        env.refresh_change_flags();
+        assert!(!env.vars[0].has_runtime_override());
+        assert!(env.vars[0].modified);
+        assert_eq!(env.vars[0].value, "new-secret");
+        let refresh = env.vars[0].reload(0).unwrap();
+        env.refresh_change_flags();
+        assert!(env.vars[0].modified);
+        env.apply_update(&EnvUpdate {
+            env_id: env.id,
+            index: 0,
+            resolution_id: refresh.resolution_id,
+            value: Some("refreshed-secret".into()),
+        });
+        assert!(env.vars[0].modified);
+        assert_eq!(env.source_baseline, baseline);
+        env.vars[0].key = "RENAMED".into();
+        env.refresh_change_flags();
+        assert!(env.vars[0].user_added);
+        assert_eq!(env.changed_var_count(), 2);
+        env.vars.clear();
+        env.refresh_change_flags();
+        assert_eq!(
+            env.changed_var_count(),
+            1,
+            "deletion remains visible without any rows"
+        );
     }
 
     #[test]
     fn apply_update_failure_stays_pending() {
         let (mut env, _p) = parse_vars_pending("t".into(), "B={{ ssm:/demo/p }}");
         env.apply_update(&EnvUpdate {
+            resolution_id: env.vars[0].resolution_id,
             env_id: env.id,
             index: 0,
             value: None,

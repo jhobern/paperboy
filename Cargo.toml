@@ -1,6 +1,6 @@
 [package]
 name = "paperboy"
-version = "0.9.0"
+version = "0.10.1"
 edition = "2024"
 description = "A Rust TUI API tester"
 readme = "README.md"
@@ -45,7 +45,7 @@ tui = [
 gui = [
     "dep:ratatui",
     "dep:eframe",
-    "dep:egui_extras",
+
     "dep:egui-phosphor",
     "dep:rfd",
     "dep:tempfile",
@@ -97,6 +97,7 @@ sha1 = "0.10"
 md-5 = "0.10"
 hmac = "0.12"
 regex = "1"
+similar = "2"
 # Local-time formatting for the report name `{time}` token. `Local` reads the
 # system timezone via libc (robust in our multithreaded runner, unlike the
 # `time` crate's local-offset guard). Already in the tree via `hurl`.
@@ -114,9 +115,8 @@ nom = "7.0"
 # front-end-agnostic core (`session`, `request`, `collection`, `environment`,
 # `theme`, …) as the terminal UI, so the two never duplicate logic. egui is
 # immediate-mode like ratatui, so the panel model and RGB theming map across
-# directly. `egui_extras` provides the table/grid builders the panels use.
+# directly.
 eframe = { version = "0.35", optional = true }
-egui_extras = { version = "0.35", optional = true }
 # Phosphor icon font for the GUI. egui's bundled emoji/symbol fonts don't
 # actually contain the folder/file/report/key/caret glyphs the tree needs (they
 # render as empty "tofu" boxes on many systems), so we register the Phosphor

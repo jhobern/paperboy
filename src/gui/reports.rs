@@ -2,8 +2,6 @@
 //! the shared session state. Selecting one opens it in the Scratch-style block
 //! editor ([`super::report_editor`]); "New report" starts a fresh scratch one.
 
-use std::path::PathBuf;
-
 use eframe::egui::{self, RichText};
 
 use super::app::GuiApp;
@@ -58,9 +56,26 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for (i, report) in app.session.reports.iter().enumerate() {
-                let label = RichText::new(format!("{} {}", super::icons::REPORT, report.name))
-                    .color(theme.text);
-                if super::widgets::selectable_row(ui, false, label).clicked() {
+                let ready =
+                    app.report_ready(report.path.as_deref().map(std::path::Path::new), Some(i));
+                let label = RichText::new(format!(
+                    "{} {}{}",
+                    super::icons::REPORT,
+                    report.name,
+                    if ready {
+                        format!(" {}", super::icons::READY)
+                    } else {
+                        String::new()
+                    }
+                ))
+                .color(theme.text);
+                let response = super::widgets::selectable_row(ui, false, label);
+                let response = if ready {
+                    response.on_hover_text(app.strings.gui_ready_hint)
+                } else {
+                    response
+                };
+                if response.clicked() {
                     open = Some(i);
                 }
                 if let Some(path) = &report.path {
@@ -85,11 +100,7 @@ fn open_report(app: &mut GuiApp, i: usize) {
     let Some(pr) = app.session.reports.get(i) else {
         return;
     };
-    let mut report = Report::from_text(pr.name.clone(), pr.text.clone());
-    report.name = pr.name.clone();
-    report.path = pr.path.as_ref().map(PathBuf::from);
-    report.git_origin = pr.git_origin.clone();
-    report.dirty = false;
+    let report = pr.clone().into_report();
     app.open_report_editor(ReportOrigin::Session(i), report);
     app.focus = super::Focus::Main;
 }
@@ -104,7 +115,9 @@ fn new_report(app: &mut GuiApp) {
     let report = Report::scratch(name);
     app.session.reports.push(PersistedReport {
         name: report.name.clone(),
+        fallback_name: Some(report.fallback_name.clone()),
         text: report.text.clone(),
+        baseline: report.baseline.clone(),
         path: None,
         git_origin: None,
         workspace_root: None,

@@ -25,6 +25,8 @@ use crate::request::RequestView;
 /// carries the source `.vars` path/git origin (moved here from `PersistedTab`).
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct PersistedEnv {
+    #[serde(default)]
+    pub source_baseline: Option<Vec<crate::environment::SourceVar>>,
     pub name: String,
     #[serde(default)]
     pub vars: Vec<PersistedVar>,
@@ -49,6 +51,7 @@ pub struct PersistedVar {
 impl PersistedEnv {
     pub fn from_environment(env: &Environment) -> Self {
         Self {
+            source_baseline: env.source_baseline.clone(),
             name: env.name.clone(),
             vars: env
                 .vars
@@ -71,25 +74,20 @@ impl PersistedEnv {
     /// all in a single background batch (see [`crate::environment::spawn_resolution_many`]),
     /// instead of one authorization prompt per environment.
     pub fn restore(&self) -> (Environment, Vec<PendingSecret>) {
-        let content = self
+        let sources = self
             .vars
             .iter()
             // A `.vars` line can't carry a newline, and JSON can, so a state
             // file written before values were flattened may still hold one.
-            // Flatten on the way back in rather than letting the re-parse drop
-            // everything after the first line.
-            .map(|v| format!("{}={}", v.key, crate::environment::flatten_value(&v.raw)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let (mut env, pending) = parse_vars_pending(self.name.clone(), &content);
-        // Re-apply the hand-added marker (lost by re-parsing as a file).
-        for pv in &self.vars {
-            if pv.user_added
-                && let Some(var) = env.vars.iter_mut().find(|x| x.key == pv.key)
-            {
-                var.user_added = true;
-            }
-        }
+            .map(|v| crate::environment::SourceVar {
+                key: v.key.clone(),
+                raw: crate::environment::flatten_value(&v.raw),
+            })
+            .collect();
+        // Snapshot values are already parsed. Re-importing them as a file
+        // would trim literal whitespace and could discard imported '#' keys.
+        let (mut env, _) = parse_vars_pending(self.name.clone(), "");
+        let pending = env.apply_sources(sources);
         env.path = self
             .path
             .clone()
@@ -97,6 +95,23 @@ impl PersistedEnv {
             .map(std::path::PathBuf::from)
             .map(crate::shared_utils::file_path);
         env.git_origin = self.git_origin.clone();
+        // Older sessions cannot recover deleted entries; treat their stored
+        // source as the baseline rather than reading a potentially changed file.
+        if let Some(baseline) = &self.source_baseline {
+            env.source_baseline = Some(baseline.clone());
+        } else {
+            env.source_baseline = (env.path.is_some() || env.git_origin.is_some()).then(|| {
+                self.vars
+                    .iter()
+                    .filter(|v| !v.user_added)
+                    .map(|v| crate::environment::SourceVar {
+                        key: v.key.clone(),
+                        raw: crate::environment::flatten_value(&v.raw),
+                    })
+                    .collect()
+            });
+        }
+        env.refresh_change_flags();
         (env, pending)
     }
 }
@@ -104,6 +119,10 @@ impl PersistedEnv {
 #[derive(Serialize, Deserialize, Default)]
 pub struct PersistedTab {
     pub name: String,
+    /// New snapshots preserve the last loaded/saved source even when the file
+    /// changes externally. Only old snapshots need the legacy baseline repair.
+    #[serde(default)]
+    pub trusted_source_baselines: bool,
     #[serde(default)]
     pub entries: Vec<HurlEntry>,
     #[serde(default)]
@@ -194,6 +213,7 @@ impl PersistedTab {
     pub fn from_collection(c: &Collection, env_index: Option<usize>) -> Self {
         Self {
             name: c.name.clone(),
+            trusted_source_baselines: true,
             // A Workspace-bound tab's entries are never a trusted snapshot —
             // its folder is re-scanned and the selected file re-read fresh
             // from disk on restore (see `into_collection`), so there's no
@@ -344,7 +364,9 @@ impl PersistedTab {
         c.path = path;
         // After the path, which is what the baselines are checked against.
         if restored_entries {
-            c.repair_restored_baselines();
+            if !self.trusted_source_baselines {
+                c.repair_restored_baselines();
+            }
             // After the baselines, which is what the file's requests are
             // matched against to work out what the list still holds.
             c.rebuild_restored_structure_baseline();
@@ -400,8 +422,15 @@ impl PersistedTab {
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct PersistedReport {
     pub name: String,
+    /// The title to recover when an edited name directive is removed.
+    #[serde(default)]
+    pub fallback_name: Option<String>,
     #[serde(default)]
     pub text: String,
+    /// Source saved to the document's destination, distinct from session edits.
+    /// Missing in older sessions; never infer it from the edited session text.
+    #[serde(default)]
+    pub baseline: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
@@ -441,7 +470,9 @@ impl PersistedReport {
     pub fn from_report(r: &crate::report::Report) -> Self {
         Self {
             name: r.name.clone(),
+            fallback_name: Some(r.fallback_name.clone()),
             text: r.text.clone(),
+            baseline: r.baseline.clone(),
             path: r.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             git_origin: r.git_origin.clone(),
             // Workspace context lives on the TUI `ReportTab`, not the core
@@ -452,16 +483,18 @@ impl PersistedReport {
         }
     }
 
-    /// Rebuild an in-memory report from persisted state. A restored report is
-    /// not marked dirty (it matches what was last saved/persisted).
+    /// Restore edits without mistaking session persistence for a document save.
     pub fn into_report(self) -> crate::report::Report {
+        let dirty = self.baseline.as_deref() != Some(self.text.as_str());
         crate::report::Report {
             id: crate::report::report::next_report_id(),
+            fallback_name: self.fallback_name.unwrap_or_else(|| self.name.clone()),
             name: self.name,
             text: self.text,
+            baseline: self.baseline,
             path: self.path.map(PathBuf::from),
             git_origin: self.git_origin,
-            dirty: false,
+            dirty,
         }
     }
 }
@@ -774,7 +807,88 @@ pub fn save_state(state: &PersistedState) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn environment_snapshots_preserve_duplicate_rows_and_literal_whitespace() {
+        let (mut env, _) =
+            crate::environment::parse_vars_pending("test".into(), "A=one\nA=two\nEMPTY=");
+        env.vars.push(crate::environment::EnvVar::user(
+            "#imported-key".into(),
+            "  spaced  ".into(),
+        ));
+        env.mark_saved();
+        let source = env.to_vars_text();
+        let (restored, _) = super::PersistedEnv::from_environment(&env).restore();
+        assert_eq!(restored.to_vars_text(), source);
+        assert!(!restored.has_source_changes());
+        assert_eq!(restored.changed_var_count(), 0);
+        assert!(restored.vars.iter().all(|v| !v.modified && !v.user_added));
+    }
+
+    #[test]
+    fn environment_baseline_survives_restart_without_runtime_secret_values() {
+        let (mut env, pending) = crate::environment::parse_vars_pending(
+            "test".into(),
+            "A=original\nTOKEN={{ ssm:/token }}\nDELETED=old",
+        );
+        env.apply_update(&crate::environment::EnvUpdate {
+            env_id: env.id,
+            index: 1,
+            resolution_id: pending[0].resolution_id,
+            value: Some("provider-secret".into()),
+        });
+        env.vars[1].set_user_value_secrecy("temporary-secret".into(), true, 1);
+        env.vars[0].key = "RENAMED".into();
+        env.vars[0].set_user_value_secrecy("changed".into(), false, 0);
+        env.vars.pop();
+        let json = serde_json::to_string(&super::PersistedEnv::from_environment(&env)).unwrap();
+        assert!(!json.contains("provider-secret"));
+        assert!(!json.contains("temporary-secret"));
+        let persisted: super::PersistedEnv = serde_json::from_str(&json).unwrap();
+        let (mut restored, _) = persisted.restore();
+        assert!(restored.has_source_changes());
+        assert!(!restored.vars[1].has_runtime_override());
+        restored.revert_sources();
+        assert_eq!(
+            restored.to_vars_text(),
+            "A=original\nTOKEN={{ ssm:/token }}\nDELETED=old"
+        );
+    }
     use super::*;
+
+    #[test]
+    fn changes_request_baseline_survives_external_file_edit_and_restart() {
+        let path =
+            std::env::temp_dir().join(format!("paperboy-baseline-{}.hurl", uuid::Uuid::new_v4()));
+        let original = "GET https://example.test/original\n";
+        std::fs::write(&path, original).unwrap();
+        let mut collection = Collection::new("API".into(), crate::hurl::parse_hurl(original));
+        collection.path = Some(path.clone());
+        let baseline = collection.entries[0].baseline.clone();
+        collection.entries[0].url = "https://example.test/local-edit".into();
+        collection.entries[0].mark_edited();
+        let json =
+            serde_json::to_string(&PersistedTab::from_collection(&collection, None)).unwrap();
+        std::fs::write(&path, "GET https://example.test/external-edit\n").unwrap();
+        let persisted: PersistedTab = serde_json::from_str(&json).unwrap();
+        let (restored, _) = persisted.into_collection(None);
+        assert_eq!(restored.entries[0].baseline, baseline);
+        assert!(restored.entries[0].modified);
+        assert_eq!(restored.entries[0].url, "https://example.test/local-edit");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn changes_missing_request_baseline_is_not_invented_by_restoration() {
+        let mut collection = Collection::new(
+            "API".into(),
+            crate::hurl::parse_hurl("GET https://example.test\n"),
+        );
+        collection.entries[0].baseline = None;
+        collection.entries[0].modified = true;
+        let (restored, _) = PersistedTab::from_collection(&collection, None).into_collection(None);
+        assert!(restored.entries[0].baseline.is_none());
+        assert!(restored.entries[0].modified);
+    }
 
     #[test]
     fn persisted_report_round_trips_through_serde_and_back() {
@@ -792,7 +906,64 @@ mod tests {
         assert_eq!(restored.name, "Nightly");
         assert_eq!(restored.text, r.text);
         assert_eq!(restored.path, r.path);
+        assert_eq!(restored.baseline, r.baseline);
         assert!(!restored.dirty, "a restored report is not dirty");
+    }
+
+    #[test]
+    fn persisted_report_preserves_unsaved_edits_and_baseline_after_restart() {
+        let mut report = crate::report::Report::from_text("report", "REQUEST original\n");
+        report.set_text("REQUEST edited\n");
+        let json = serde_json::to_string(&PersistedReport::from_report(&report)).unwrap();
+        let mut restored = serde_json::from_str::<PersistedReport>(&json)
+            .unwrap()
+            .into_report();
+        assert_eq!(restored.text, "REQUEST edited\n");
+        assert_eq!(restored.baseline.as_deref(), Some("REQUEST original\n"));
+        assert!(restored.dirty);
+        restored.set_text("REQUEST original\n");
+        assert!(!restored.dirty);
+    }
+
+    #[test]
+    fn persisted_report_retains_name_fallback_when_reverting_after_restart() {
+        let mut report = crate::report::Report::from_text("original", "REQUEST original\n");
+        report.set_text("# name: Renamed\nREQUEST original\n");
+        let json = serde_json::to_string(&PersistedReport::from_report(&report)).unwrap();
+        let mut restored = serde_json::from_str::<PersistedReport>(&json)
+            .unwrap()
+            .into_report();
+        restored.set_text(restored.baseline.clone().unwrap());
+        assert_eq!(restored.name, "original");
+        assert!(!restored.dirty);
+    }
+
+    #[test]
+    fn legacy_persisted_report_has_unknown_baseline_not_saved_session_text() {
+        let mut restored = serde_json::from_str::<PersistedReport>(
+            r#"{"name":"legacy","text":"REQUEST edited\n","path":"saved.trail"}"#,
+        )
+        .unwrap()
+        .into_report();
+        assert!(restored.baseline.is_none());
+        assert!(restored.dirty);
+        restored.set_text(restored.text.clone());
+        assert!(restored.dirty);
+        restored.mark_saved();
+        assert_eq!(restored.baseline.as_deref(), Some("REQUEST edited\n"));
+        assert!(!restored.dirty);
+    }
+
+    #[test]
+    fn persisted_report_scratch_keeps_empty_baseline_after_restart() {
+        let report = crate::report::Report::scratch("scratch");
+        let json = serde_json::to_string(&PersistedReport::from_report(&report)).unwrap();
+        let restored = serde_json::from_str::<PersistedReport>(&json)
+            .unwrap()
+            .into_report();
+        assert_eq!(restored.baseline.as_deref(), Some(""));
+        assert_eq!(restored.text, report.text);
+        assert!(restored.dirty);
     }
 
     /// Build a `.hurl` file of three named GET requests in a fresh temp

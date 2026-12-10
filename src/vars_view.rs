@@ -123,6 +123,8 @@ mod tests {
 
     fn var(key: &str) -> EnvVar {
         EnvVar {
+            resolution_id: crate::environment::next_env_id(),
+            runtime_override: false,
             key: key.into(),
             value: "from-env".into(),
             source: ValueSource::Literal,
@@ -137,6 +139,7 @@ mod tests {
 
     fn env_with(keys: &[&str]) -> Environment {
         Environment {
+            source_baseline: None,
             id: 1,
             name: "e".into(),
             vars: keys.iter().map(|k| var(k)).collect(),

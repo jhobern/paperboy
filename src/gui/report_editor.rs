@@ -75,6 +75,7 @@ pub struct SourceFind {
 }
 
 pub struct ReportEditor {
+    pub(super) ready: Option<super::ready::Ready>,
     pub origin: ReportOrigin,
     pub report: Report,
     pub view: EditorView,
@@ -344,6 +345,7 @@ impl ReportEditor {
     /// Build an editor for a core [`Report`], parsing its text up front.
     pub fn new(origin: ReportOrigin, report: Report) -> Self {
         let mut ed = Self {
+            ready: None,
             origin,
             report,
             view: EditorView::Blocks,
@@ -403,6 +405,16 @@ impl ReportEditor {
         RunKey::of(&self.report)
     }
 
+    pub(super) fn run_location(&self) -> super::ready::Location {
+        super::ready::Location {
+            report: self.report.clone(),
+            session_index: match self.origin {
+                ReportOrigin::Session(i) => Some(i),
+                ReportOrigin::Workspace => None,
+            },
+        }
+    }
+
     /// Lift the run out of the editor so it can outlive it.
     ///
     /// Called when the editor is closed or replaced. Everything about a *run*
@@ -410,6 +422,8 @@ impl ReportEditor {
     /// with the editor, because it is rebuilt from the report text anyway.
     pub fn park_run(&mut self) -> ParkedRun {
         ParkedRun {
+            ready: self.ready.take(),
+            location: Some(self.run_location()),
             // Nothing to announce yet: the run is only now going out of sight.
             finished: None,
             view: Some(self.view),
@@ -432,6 +446,7 @@ impl ReportEditor {
     /// collected while you were elsewhere — and keeps streaming if it is still
     /// going.
     pub fn adopt_run(&mut self, parked: ParkedRun) {
+        self.ready = parked.ready;
         self.result = parked.result;
         self.progress = parked.progress;
         self.run = parked.run;
@@ -530,6 +545,11 @@ impl ReportEditor {
     fn set_text(&mut self, text: String) {
         self.report.set_text(text);
         self.reparse();
+    }
+
+    pub(super) fn apply_review_text(&mut self, app: &mut GuiApp, text: String) {
+        self.set_text(text);
+        sync_back(self, app);
     }
 
     /// Push the current text onto the undo stack, then apply a structural edit
@@ -761,6 +781,7 @@ impl ReportEditor {
                 self.result_run_params = chosen.clone();
                 inputs.params = chosen;
                 self.result = None;
+                self.ready = None;
                 self.progress = None;
                 self.results_exported = false;
                 self.last_export = None;
@@ -892,6 +913,8 @@ impl ReportEditor {
         // Clear streaming progress so no row is left rendering as "running".
         // The partial grid in `self.result` is intentionally kept.
         self.progress = None;
+        self.results_exported = false;
+        self.last_export = None;
         // A stopped run never finishes, so what was queued for its end goes.
         self.queued_reruns.clear();
         // What came back stays as it was — rows, summary, matrix, filters —
@@ -906,6 +929,7 @@ impl ReportEditor {
         // Back to every row, so whatever filter was up can't leave the grid
         // looking empty.
         self.results_filter = RowFilter::All;
+        self.ready = self.result.as_ref().map(super::ready::Ready::new);
         app.session.status = Some(Status::ReportRunStopped);
     }
 
@@ -1138,6 +1162,7 @@ impl ReportEditor {
         self.results_exported = false;
         self.last_export = None;
         self.run = Some(report_run::spawn_resume(inputs, result.clone()));
+        self.ready = None;
         app.session.status = Some(Status::ReportRunning);
     }
 
@@ -1340,6 +1365,7 @@ impl ReportEditor {
                 self.progress = Some(RunProgress::rerun(total, &rows));
                 let started = rows.len();
                 self.run = Some(report_run::spawn_rerun(inputs, paths, rows));
+                self.ready = None;
                 app.session.status = Some(Status::rerunning(started));
             }
             Err(context::RunInputError::Unbound) => {
@@ -1360,9 +1386,13 @@ impl ReportEditor {
         let mut rerun_landed = false;
         match report_run::drain(handle, &mut self.result, &mut self.progress) {
             report_run::Drained::Progress { done, total } => {
+                self.results_exported = false;
+                self.last_export = None;
                 app.session.status = Some(Status::ReportRunProgress { done, total });
             }
             report_run::Drained::Done { rows, errors } => {
+                self.results_exported = false;
+                self.last_export = None;
                 app.session.status = Some(Status::ReportRunDone { rows, errors });
                 // The finished result numbers its rows afresh (a comparison
                 // folds each baseline away), so a drill-down opened during the
@@ -1395,6 +1425,8 @@ impl ReportEditor {
                 app.session.status = Some(if replaced.is_empty() {
                     Status::ReportRowRerunLost
                 } else {
+                    self.results_exported = false;
+                    self.last_export = None;
                     Status::ReportRowRerunDone { errors }
                 });
                 // The rows under the live summary changed without the count
@@ -1412,6 +1444,7 @@ impl ReportEditor {
             self.fall_back_from_an_empty_filter();
         }
         if finished {
+            self.ready = self.result.as_ref().map(super::ready::Ready::new);
             self.run = None;
             false
         } else {
@@ -2624,6 +2657,7 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
     };
     let th = app.theme;
     let mut close = false;
+    let mut view_changes = false;
     // Fill the form from what this report was last run with, once per editor.
     ed.seed_params(&app.session);
     // NB: `pending_toolbar` is *not* cleared here. It is always taken at the end
@@ -2714,6 +2748,9 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
         // toggle rather than inside the source view because it is about the
         // document, not about one way of looking at it.
         ui.separator();
+        if ui.button(app.strings.changes_view).clicked() {
+            view_changes = true;
+        }
         if ui
             .button(app.strings.gui_report_reindent)
             .on_hover_text(app.strings.gui_report_reindent_help)
@@ -2892,7 +2929,17 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
     match ed.view {
         EditorView::Source => source_view(&mut ed, app, ui),
         EditorView::Blocks => blocks_view(&mut ed, app, ui),
-        EditorView::Results => results_view(&mut ed, app, ui),
+        EditorView::Results => {
+            results_view(&mut ed, app, ui);
+            if ui.input(|i| i.focused)
+                && !app.dialog_is_open()
+                && ed.dry_run.is_none()
+                && ed.result.is_some()
+                && ed.run.is_none()
+            {
+                ed.ready = None;
+            }
+        }
     }
 
     // `p` opens the run settings, as it does in the terminal UI — but not while
@@ -2977,7 +3024,8 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
     // came back with the caret moved. Text editing is exactly what the widget's
     // undoer is for (it undoes by typed word, not by whole snapshot), so in
     // that view it is left to do the job alone.
-    if ed.view != EditorView::Source
+    if !app.dialog_is_open()
+        && ed.view != EditorView::Source
         && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z))
     {
         ed.undo();
@@ -3017,6 +3065,9 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
     // because that is where both of those promises are kept, and a second
     // implementation of one of them is how this path came to drop the other.
     app.report_editor = Some(ed);
+    if view_changes {
+        app.open_report_changes();
+    }
     if close {
         app.close_report_editor();
     }
@@ -3128,12 +3179,7 @@ fn highlight_ctx(ed: &mut ReportEditor, app: &GuiApp) -> std::rc::Rc<HlCtx> {
     let ctx = std::rc::Rc::new(HlCtx {
         error_line: ed.parse_error_line,
         collection_resolves: ed.primary.is_some(),
-        loaded_envs: app
-            .session
-            .global_envs
-            .iter()
-            .map(|e| e.name.clone())
-            .collect(),
+        loaded_envs: app.session.report_environment_names().into_iter().collect(),
         request_names: ed
             .primary
             .as_deref()
@@ -3165,9 +3211,7 @@ fn highlight_ctx_key(ed: &ReportEditor, app: &GuiApp) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ed.parse_error_line.hash(&mut h);
     ed.primary.is_some().hash(&mut h);
-    for e in &app.session.global_envs {
-        e.name.hash(&mut h);
-    }
+    app.session.report_environment_names().hash(&mut h);
     for e in ed.primary.iter().flatten() {
         e.title.hash(&mut h);
     }
@@ -3602,12 +3646,7 @@ fn show_param_modal(ed: &mut ReportEditor, app: &mut GuiApp, ctx: &egui::Context
     // picker at the end without the form's own words going out of scope.
     let s = Strings::mapped(&app.session.language, super::icons::drawable);
     let rows = ed.param_rows(&s);
-    let envs: Vec<String> = app
-        .session
-        .global_envs
-        .iter()
-        .map(|e| e.name.clone())
-        .collect();
+    let envs = app.session.report_environment_names();
     let offers = report_environment_offers(ed, app, &ed.param_values);
     // Nothing may be started while a value would send the run at a hole.
     let ready = rows.iter().all(|r| r.problem.is_none());
@@ -7715,12 +7754,7 @@ fn block_row(
     let bg_slot = ui.painter().add(egui::Shape::Noop);
     // Loaded environment names — the choices a BASELINE/COMPARISON dropdown
     // offers. Cheap to gather; only consulted by env-role chips.
-    let env_choices: Vec<String> = app
-        .session
-        .global_envs
-        .iter()
-        .map(|e| e.name.clone())
-        .collect();
+    let env_choices = app.session.report_environment_names();
     // A cheap owned copy of the node so the chip cluster / applicability checks
     // don't hold a borrow of `ed` across the inline editor (which needs `&mut`).
     let node = ed
@@ -8817,12 +8851,7 @@ fn header_strip(ed: &ReportEditor, app: &GuiApp, ui: &mut egui::Ui, acts: &mut V
             s.gui_report_collection_unsaved,
         )
     };
-    let envs: Vec<String> = app
-        .session
-        .global_envs
-        .iter()
-        .map(|e| e.name.clone())
-        .collect();
+    let envs = app.session.report_environment_names();
 
     let formats: Vec<String> = crate::report::writer::OUTPUT_EXTENSIONS
         .iter()
@@ -11428,6 +11457,8 @@ fn sync_back(ed: &ReportEditor, app: &mut GuiApp) {
     {
         r.text = ed.report.text.clone();
         r.name = ed.report.name.clone();
+        r.fallback_name = Some(ed.report.fallback_name.clone());
+        r.baseline = ed.report.baseline.clone();
     }
 }
 
@@ -11466,7 +11497,7 @@ fn save_report(ed: &mut ReportEditor, app: &mut GuiApp) {
             return;
         }
     } else {
-        ed.report.dirty = false;
+        ed.report.mark_saved();
     }
     sync_back(ed, app);
     app.session.save();
@@ -17055,6 +17086,10 @@ pub(crate) mod stop_run_tests {
             "the run is retired immediately, without waiting for the worker"
         );
         assert!(matches!(app.session.status, Some(Status::ReportRunStopped)));
+        assert!(
+            ed.ready.is_none(),
+            "stopping before any output has nothing to read"
+        );
 
         // The worker is still alive and still winding down: it has not sent
         // `Done`, and sending now must not resurrect the run.
@@ -17076,6 +17111,7 @@ pub(crate) mod stop_run_tests {
         ed.params_confirmed = true;
         ed.param_values.insert("REGION".into(), "eu".into());
         ed.start_dry_run(&mut app);
+        assert!(ed.ready.is_none(), "a preview is not a completed run");
         assert_eq!(
             ed.result_run_params.get("REGION").map(String::as_str),
             Some("au")
@@ -17434,6 +17470,10 @@ pub(crate) mod stop_run_tests {
 
         ed.stop_run(&mut app);
 
+        assert!(
+            ed.ready.is_some(),
+            "partial output remains available to review"
+        );
         assert_eq!(
             ed.result.as_ref().map(|r| r.rows.len()),
             Some(1),

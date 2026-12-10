@@ -93,7 +93,7 @@ pub struct ReportRunInputs {
     /// Aliased helper collections, loaded and ready for `alias/name` lookups.
     pub helpers: Vec<HelperCollection>,
     pub base_vars: HashMap<String, String>,
-    pub named_envs: HashMap<String, HashMap<String, String>>,
+    pub named_envs: super::environments::Environments,
     pub root: Option<PathBuf>,
     pub file_root: Option<PathBuf>,
     /// The language the run's own errors are phrased in. Built English and
@@ -407,9 +407,11 @@ pub fn report_diagnostics(
             })
             .collect()
     });
-    let env_names: Vec<String> = global_envs.iter().map(|e| e.name.clone()).collect();
+    let environments = super::environments::Environments::discover(collections, global_envs);
+    let env_names = environments.names();
     let (base_dir, anchored) = report_base_dir(flow, report_path);
-    let base_var_names = base_var_names(collections, global_envs, flow, bound);
+    let mut base_var_names = base_var_names(collections, global_envs, flow, bound);
+    let mut environment_errors = Vec::new();
     // Union of ALL loaded env variable names — used conservatively inside
     // `FOR … IN ENVS` bodies so we don't false-warn when any of the named envs
     // might supply a var.
@@ -417,6 +419,28 @@ pub fn report_diagnostics(
         .iter()
         .flat_map(|e| e.vars.iter().map(|v| v.key.clone()))
         .collect();
+    let values = super::params::effective(&flow.params(), &Default::default());
+    let base_name = flow
+        .header
+        .environment()
+        .map(|name| crate::environment::substitute(name.trim(), &values));
+    for name in environment_names(flow, &Default::default()) {
+        if !environments.contains(&name) {
+            continue; // The validator supplies the unknown-name diagnostic.
+        }
+        match environments.resolve(&name, true, strings) {
+            Ok(vars) => {
+                if base_name.as_deref() == Some(&name) {
+                    base_var_names = Some(vars.keys().cloned().collect());
+                }
+                all_env_var_names.extend(vars.into_keys());
+            }
+            Err(error) => environment_errors.push(Diagnostic {
+                severity: validate::Severity::Error,
+                message: error,
+            }),
+        }
+    }
     all_env_var_names.sort();
     all_env_var_names.dedup();
     let (helpers, helper_errors) = load_helpers(collections, flow, report_path, strings);
@@ -433,7 +457,9 @@ pub fn report_diagnostics(
         helper_errors: &helper_errors,
         strings,
     };
-    validate::validate(flow, &ctx)
+    let mut diagnostics = validate::validate(flow, &ctx);
+    diagnostics.extend(environment_errors);
+    diagnostics
 }
 
 /// A hash of everything [`report_diagnostics`] reads, so a caller can tell
@@ -493,6 +519,15 @@ pub fn diagnostics_fingerprint(
         c.name.hash(&mut h);
         c.path.hash(&mut h);
         c.env_id.hash(&mut h);
+        for path in c.workspace_env_files() {
+            path.hash(&mut h);
+            // A changed or newly-created workspace file must invalidate
+            // diagnostics even if no environment panel was opened.
+            if let Ok(meta) = std::fs::metadata(path) {
+                meta.len().hash(&mut h);
+                meta.modified().ok().hash(&mut h);
+            }
+        }
         c.entries.len().hash(&mut h);
         for e in &c.entries {
             e.title.hash(&mut h);
@@ -526,6 +561,7 @@ pub fn diagnostics_fingerprint(
     for e in global_envs {
         e.id.hash(&mut h);
         e.name.hash(&mut h);
+        e.path.hash(&mut h);
         for v in &e.vars {
             v.key.hash(&mut h);
         }
@@ -583,12 +619,15 @@ pub fn report_run_inputs(
             .map(|env| flatten_env(&env))
             .unwrap_or_default(),
     };
-    // Every loaded global environment is selectable by name in a `FOR … IN
-    // ENVS` loop.
-    let named_envs = global_envs
-        .iter()
-        .map(|e| (e.name.clone(), flatten_env(e)))
-        .collect();
+    // Workspace files are selectable without first opening an environment
+    // panel. Their values are resolved by the worker, not on the UI thread.
+    let mut named_envs = super::environments::Environments::discover(collections, global_envs);
+    named_envs.base_name = flow
+        .header
+        .environment()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned);
     let root = run_root(flow, report_path);
     // The live runner is rooted at the bound collection's directory so relative
     // form-file paths in its requests resolve as they would by hand.
@@ -733,6 +772,7 @@ mod tests {
 
         // And so is an environment gaining a variable *name* …
         let mut env = Environment {
+            source_baseline: None,
             id: 1,
             name: "e".into(),
             vars: Vec::new(),

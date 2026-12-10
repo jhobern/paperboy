@@ -926,6 +926,23 @@ incremental output for cookie continuity.
 
 `-r report.trail` runs a PaperTrail report and exits.
 
+Report fields in `[Reports]` and `WITH` support successive `jsonpath` operations
+when a response embeds JSON inside a string:
+
+```text
+REPORT REQUEST process WITH
+    Overall: jsonpath "$.dfa_results[0].result" jsonpath "$.overall" TRUTH "{{ CATEGORY }}" DETAIL
+END
+```
+
+For `{"dfa_results":[{"result":"{\"overall\":\"Fail\"}"}]}`, this reports `Fail`.
+Each additional `jsonpath` parses the preceding **string** as JSON; objects,
+arrays and other non-string values are not implicitly converted. Chains can
+have more than two stages and use the same supported path syntax as a single
+query. Missing paths, invalid JSON, and malformed or unsupported query suffixes
+yield the usual no-match marker. This does not enable other Hurl filters.
+The evaluator is shared by the GUI, TUI and headless report runner.
+
 Reports can reuse uploaded document sessions or other prepared resources across
 runs with `CACHE` / `PERSIST`, and repair expired entries with
 `CACHE REFRESH` inside bounded `RECOVER RETRY(1)` blocks. See

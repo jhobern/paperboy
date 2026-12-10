@@ -105,9 +105,8 @@ impl RunProgress {
 ///
 /// A report opened from a Workspace tree is loaded afresh from disk each time,
 /// so its [`Report::id`](crate::report::Report::id) is a *different* number on
-/// the way back in — the file path is the only thing that survives. A session
-/// report keeps its id (it is cloned out of the session), and may have no path
-/// at all if it has never been saved.
+/// the way back in — the file path is the only thing that survives. Unsaved
+/// session reports recover their previous id from the parked run's location.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum RunKey {
     Path(std::path::PathBuf),
@@ -132,6 +131,8 @@ impl RunKey {
 /// the app instead, and the editor borrows it while it is open.
 #[derive(Default)]
 pub struct ParkedRun {
+    pub(super) ready: Option<super::ready::Ready>,
+    pub(super) location: Option<super::ready::Location>,
     pub result: Option<ReportResult>,
     pub progress: Option<RunProgress>,
     pub run: Option<RunHandle>,
@@ -193,16 +194,27 @@ impl ParkedRun {
             // the status line has been counting this run's rows up, and
             // leaving it stopped one short of the total reads as a run that
             // stalled rather than one that finished.
-            Drained::Done { rows, errors } => self.finished = Some((rows, errors)),
+            Drained::Done { rows, errors } => {
+                self.finished = Some((rows, errors));
+                self.results_exported = false;
+                self.last_export = None;
+            }
+            Drained::Progress { .. } => {
+                self.results_exported = false;
+                self.last_export = None;
+            }
             // Rows changed while nobody was looking: whatever was exported
             // describes the table as it was.
-            Drained::Rerun { replaced, .. } if !replaced.is_empty() => {
+            Drained::Rerun { replaced, .. } | Drained::LiveRerun { replaced, .. }
+                if !replaced.is_empty() =>
+            {
                 self.results_exported = false;
                 self.last_export = None;
             }
             _ => {}
         }
         if handle.finished() {
+            self.ready = self.result.as_ref().map(super::ready::Ready::new);
             self.run = None;
             return false;
         }
@@ -889,6 +901,22 @@ fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_export_of_streaming_rows_does_not_mark_the_final_result_exported() {
+        let (handle, tx) = test_handle();
+        let mut parked = ParkedRun {
+            run: Some(handle),
+            results_exported: true,
+            last_export: Some("partial.csv".into()),
+            ..Default::default()
+        };
+        tx.send(RunUpdate::Done(ReportResult::default())).unwrap();
+        parked.pump();
+        assert!(parked.result.is_some());
+        assert!(!parked.results_exported);
+        assert!(parked.last_export.is_none());
+    }
     use crate::report::model::{ReportResult, ReportRow};
 
     fn row(path: Vec<(usize, usize)>, status: &str) -> ReportRow {
