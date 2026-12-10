@@ -616,6 +616,22 @@ impl GuiApp {
         self.session.save();
     }
 
+    /// Opens the files named on the command line and persists the result. A collection replaces whatever
+    /// report the restored session had in the centre column.
+    pub fn open_startup_files(
+        &mut self,
+        startup: &crate::session::StartupFiles,
+    ) -> Result<(), String> {
+        self.session.open_startup_files(startup)?;
+        if startup.collection.is_some() {
+            self.close_report_editor();
+            self.show_reports = false;
+            self.switch_to_tab(self.session.active_tab);
+        }
+        self.session.save();
+        Ok(())
+    }
+
     /// Reopen the centre column on whatever it was showing last time.
     ///
     /// Only session report tabs are restored here: a report opened from a

@@ -181,6 +181,10 @@ pub struct PersistedTab {
     /// loaded collection file as it always did.
     #[serde(default)]
     pub workspace_selected_path: Option<String>,
+    /// Whether the tab held an unsaved delete or reorder when saved. The restore cannot tell one from a file
+    /// changed on disk since, so it is recorded rather than derived. `None` in state files that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsaved_structure: Option<bool>,
 }
 
 /// Enough information to offer redownloading a Workspace whose entire
@@ -257,6 +261,7 @@ impl PersistedTab {
                 (Some(root), Some(sel)) => sel.strip_prefix(root).ok().map(rel_slashes),
                 _ => None,
             },
+            unsaved_structure: c.workspace_root.is_none().then_some(c.structure_modified),
         }
     }
 
@@ -356,6 +361,7 @@ impl PersistedTab {
         let baselines: Vec<Option<String>> = restored_entries
             .then(|| entries.iter().map(|e| e.baseline.clone()).collect())
             .unwrap_or_default();
+        let entries_edited = restored_entries && entries.iter().any(|e| e.modified || e.user_added);
         let mut c = Collection::new(self.name, entries);
         if restored_entries {
             c.adopt_restored_entries(baselines);
@@ -370,6 +376,8 @@ impl PersistedTab {
             // After the baselines, which is what the file's requests are
             // matched against to work out what the list still holds.
             c.rebuild_restored_structure_baseline();
+            c.edited_before_restart =
+                entries_edited || self.unsaved_structure.unwrap_or(c.structure_modified);
         }
         c.git_origin = self.git_origin;
         c.env_id = env_id;

@@ -6,9 +6,13 @@ use std::time::Duration;
 
 use crate::i18n::{Language, Strings};
 
-pub fn start(foreground: bool, ready_file: Option<PathBuf>) -> Result<(), String> {
+pub fn start(
+    foreground: bool,
+    ready_file: Option<PathBuf>,
+    startup: crate::session::StartupFiles,
+) -> Result<(), String> {
     if foreground {
-        super::run(ready_file)
+        super::run(ready_file, startup)
     } else {
         launch_detached().map_err(|e| e.to_string())
     }

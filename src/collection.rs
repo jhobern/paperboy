@@ -557,6 +557,9 @@ pub struct Collection {
     /// request back where it started, or restoring the one just deleted — left
     /// the collection marked unsaved with nothing left to save.
     pub structure_modified: bool,
+    /// Whether this tab held unsaved edits when the previous session saved it, as opposed to differences the
+    /// restore found because the file changed on disk since.
+    pub edited_before_restart: bool,
 
     /// What the entry list looked like when it was last read from or written to
     /// disk, as the sequence of [`HurlEntry::uid`] stamps. Compared against the
@@ -657,6 +660,7 @@ impl Collection {
             workspace_scan: RefCell::new(None),
             workspace_pending: HashMap::new(),
             structure_modified: false,
+            edited_before_restart: false,
             structure_baseline: Vec::new(),
             workspace_baselines: HashMap::new(),
             workspace_structure_modified: HashSet::new(),

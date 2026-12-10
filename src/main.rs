@@ -79,10 +79,11 @@ const DEFAULT_MODE: &str =
 const DEFAULT_MODE: &str = "";
 
 #[cfg(feature = "tui")]
-const DEFAULT_EXAMPLE: &str =
-    "\x20 paperboy                            Launch the terminal UI (default)\n";
+const DEFAULT_EXAMPLE: &str = "\x20 paperboy                            Launch the terminal UI (default)\n\
+\x20 paperboy -t -c collection.hurl -e environment.vars   Open a collection and environment in the terminal UI\n";
 #[cfg(all(not(feature = "tui"), feature = "gui"))]
-const DEFAULT_EXAMPLE: &str = "\x20 paperboy --gui                      Launch the graphical UI\n";
+const DEFAULT_EXAMPLE: &str = "\x20 paperboy --gui                      Launch the graphical UI\n\
+\x20 paperboy -g -c collection.hurl -e environment.vars   Open a collection and environment in the graphical UI\n";
 #[cfg(all(not(feature = "tui"), not(feature = "gui")))]
 const DEFAULT_EXAMPLE: &str = "";
 
@@ -141,6 +142,7 @@ struct Cli {
     #[command(flatten)]
     saved: report::saved::Options,
     /// Run the given collection (Hurl `.hurl` or Postman `.json`) headlessly and print the results.
+    /// With `-g`/`-t`, open it in that UI instead (reusing a tab already showing it).
     #[arg(short = 'c', long, value_name = "FILE")]
     collection: Option<String>,
 
@@ -150,7 +152,8 @@ struct Cli {
     /// (e.g. `-e prod.vars -e staging.vars` satisfies
     /// `FOR … IN ENVS BASELINE("prod"), COMPARISON("staging")`). The first `-e`
     /// is the base variable layer. A plain collection run (`-c` only) uses just
-    /// the first.
+    /// the first. In the GUI or terminal UI every `-e` is loaded and the first is
+    /// activated on the `-c` tab, or on the active tab without `-c`.
     #[arg(short = 'e', long, value_name = "FILE")]
     env: Vec<String>,
 
@@ -160,7 +163,7 @@ struct Cli {
     /// response headers) across every request in the collection — the
     /// default streaming mode does not carry cookies between requests (an
     /// explicit `[Cookies]` section on a request is unaffected either way).
-    #[arg(short = 'b', long)]
+    #[arg(short = 'b', long, conflicts_with_all = ["gui", "tui"])]
     batch: bool,
 
     /// Run a PaperTrail report (`.trail`) and exit. The collection to run
@@ -301,15 +304,21 @@ struct Cli {
     grace: Option<u64>,
 
     /// Launch the native graphical UI (eframe/egui) instead of the terminal UI.
-    /// Ignored in the headless modes (`-c`/`-r`). Only available when built
-    /// with the `gui` feature (`cargo install paperboy --locked --features gui`).
+    /// `-c`/`-e` open their files in it rather than running headlessly; ignored
+    /// with `-r`. Only available when built with the `gui` feature
+    /// (`cargo install paperboy --locked --features gui`).
     #[arg(short = 'g', long)]
     gui: bool,
+
+    /// Launch the terminal UI (the default without `-c`), opening `-c`/`-e`
+    /// in it rather than running headlessly.
+    #[arg(short = 't', long, conflicts_with_all = ["gui", "report", "postman_import"])]
+    tui: bool,
 
     #[arg(
         long,
         requires = "gui",
-        conflicts_with_all = ["collection", "report", "postman_import"],
+        conflicts_with_all = ["report", "postman_import"],
         help = i18n::Strings::for_language(&i18n::Language::English).gui_foreground_help
     )]
     foreground: bool,
@@ -404,6 +413,7 @@ fn main() {
         if cli.postman_import
             || cli.batch
             || cli.gui
+            || cli.tui
             || cli.dry_run
             || (offline
                 && (cli.report.is_some() || cli.collection.is_some() || !cli.env.is_empty()))
@@ -489,7 +499,10 @@ fn main() {
     }
 
     // Headless CLI mode (explicit "run and exit").
-    if let Some(collection) = cli.collection {
+    if !cli.gui
+        && !cli.tui
+        && let Some(collection) = cli.collection
+    {
         if cli.env.len() > 1 {
             eprintln!(
                 "warning: multiple -e environments are only used by reports (-r); running the collection with the first one"
@@ -498,13 +511,18 @@ fn main() {
         std::process::exit(cli::run(collection, cli.env.into_iter().next(), cli.batch));
     }
 
+    let startup = session::StartupFiles {
+        collection: cli.collection.map(std::path::PathBuf::from),
+        environments: cli.env.into_iter().map(std::path::PathBuf::from).collect(),
+    };
+
     // Native GUI mode (`-g/--gui`): a graphical front-end over the same core.
     if cli.gui {
-        std::process::exit(run_gui(cli.foreground, cli.gui_ready_file));
+        std::process::exit(run_gui(cli.foreground, cli.gui_ready_file, startup));
     }
 
     // Terminal UI (the default).
-    std::process::exit(run_tui());
+    std::process::exit(run_tui(startup));
 }
 
 /// Launch the terminal UI, or explain why this build can't.
@@ -514,8 +532,8 @@ fn main() {
 /// the interactive front-end. Tell them how to get it rather than failing
 /// silently or, worse, exiting 0 as though something had run.
 #[cfg(feature = "tui")]
-fn run_tui() -> i32 {
-    if let Err(e) = tui::run() {
+fn run_tui(startup: session::StartupFiles) -> i32 {
+    if let Err(e) = tui::run(&startup) {
         eprintln!("tui error: {e}");
         return 1;
     }
@@ -526,7 +544,7 @@ fn run_tui() -> i32 {
 /// one. Calling itself headless and telling the user to reinstall would be
 /// advice to rebuild something they already have.
 #[cfg(all(not(feature = "tui"), feature = "gui"))]
-fn run_tui() -> i32 {
+fn run_tui(_startup: session::StartupFiles) -> i32 {
     eprintln!(
         "This build of PaperBoy has no terminal UI.\n\
          Pass `-g/--gui` for the graphical one, or `-c <collection.hurl>` or \
@@ -536,7 +554,7 @@ fn run_tui() -> i32 {
 }
 
 #[cfg(all(not(feature = "tui"), not(feature = "gui")))]
-fn run_tui() -> i32 {
+fn run_tui(_startup: session::StartupFiles) -> i32 {
     eprintln!(
         "This build of PaperBoy is headless: it runs collections and reports, \
          but has no user interface.\n\
@@ -553,8 +571,12 @@ fn run_tui() -> i32 {
 /// the README gets told how to get it, rather than an unhelpful "unexpected
 /// argument" from the argument parser.
 #[cfg(feature = "gui")]
-fn run_gui(foreground: bool, ready_file: Option<std::path::PathBuf>) -> i32 {
-    if let Err(e) = gui::start(foreground, ready_file) {
+fn run_gui(
+    foreground: bool,
+    ready_file: Option<std::path::PathBuf>,
+    startup: session::StartupFiles,
+) -> i32 {
+    if let Err(e) = gui::start(foreground, ready_file, startup) {
         eprintln!("gui error: {e}");
         return 1;
     }
@@ -562,7 +584,11 @@ fn run_gui(foreground: bool, ready_file: Option<std::path::PathBuf>) -> i32 {
 }
 
 #[cfg(not(feature = "gui"))]
-fn run_gui(_foreground: bool, _ready_file: Option<std::path::PathBuf>) -> i32 {
+fn run_gui(
+    _foreground: bool,
+    _ready_file: Option<std::path::PathBuf>,
+    _startup: session::StartupFiles,
+) -> i32 {
     eprintln!(
         "This build of PaperBoy has no GUI. Reinstall it with the `gui` feature:\n\
          \x20   cargo install paperboy --locked --features gui"
@@ -589,7 +615,6 @@ mod tests {
         for args in [
             vec!["paperboy", "--foreground"],
             vec!["paperboy", "--gui", "--gui-ready-file", "ready"],
-            vec!["paperboy", "--gui", "--foreground", "-c", "c.hurl"],
             vec!["paperboy", "--gui", "--foreground", "-r", "r.trail"],
             vec!["paperboy", "--gui", "--foreground", "--postman-import"],
         ] {
@@ -605,6 +630,34 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn a_ui_flag_opens_the_collection_instead_of_running_it() {
+        for args in [
+            vec![
+                "paperboy",
+                "-g",
+                "--foreground",
+                "-c",
+                "c.hurl",
+                "-e",
+                "e.vars",
+            ],
+            vec![
+                "paperboy", "-t", "-c", "c.hurl", "-e", "a.vars", "-e", "b.vars",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+        for args in [
+            vec!["paperboy", "-t", "-g"],
+            vec!["paperboy", "-g", "-b", "-c", "c.hurl"],
+            vec!["paperboy", "-t", "-b", "-c", "c.hurl"],
+            vec!["paperboy", "-t", "-r", "r.trail"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
     }
 
     /// `--fail-under` is the one argument that decides whether a deploy is

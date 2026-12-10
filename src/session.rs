@@ -132,6 +132,35 @@ pub enum PickerKind {
     Other,
 }
 
+/// Files named on the command line for an interactive front-end to open at startup.
+#[derive(Default)]
+#[cfg_attr(not(any(feature = "tui", feature = "gui")), allow(dead_code))]
+pub struct StartupFiles {
+    pub collection: Option<PathBuf>,
+    pub environments: Vec<PathBuf>,
+}
+
+#[cfg_attr(not(any(feature = "tui", feature = "gui")), allow(dead_code))]
+impl StartupFiles {
+    pub fn is_empty(&self) -> bool {
+        self.collection.is_none() && self.environments.is_empty()
+    }
+
+    fn read(path: &std::path::Path) -> Result<(PathBuf, String), String> {
+        let path = std::path::absolute(path)
+            .map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+        Ok((path, content))
+    }
+
+    fn stem(path: &std::path::Path) -> String {
+        path.file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "untitled".to_string())
+    }
+}
+
 // ── The Session ─────────────────────────────────────────────────────────────
 
 /// The whole front-end-agnostic application state. The GUI holds one of these;
@@ -373,6 +402,20 @@ impl Session {
         path: Option<PathBuf>,
         git_origin: Option<GitOrigin>,
     ) -> Option<u64> {
+        let id = self.insert_environment_text(name, content, path, git_origin);
+        if id.is_some() {
+            self.save();
+        }
+        id
+    }
+
+    fn insert_environment_text(
+        &mut self,
+        name: String,
+        content: &str,
+        path: Option<PathBuf>,
+        git_origin: Option<GitOrigin>,
+    ) -> Option<u64> {
         if !looks_like_env(content) {
             self.status = Some(Status::NotEnvironment);
             return None;
@@ -414,7 +457,6 @@ impl Session {
                 col.invalidate_request_json();
             }
             self.status = Some(Status::Loaded);
-            self.save();
             return Some(existing_id);
         }
         // Disambiguate a duplicate name so both stay usable.
@@ -441,7 +483,6 @@ impl Session {
             self.pending_env.push(spawn_resolution(id, pending));
         }
         self.status = Some(Status::Loaded);
-        self.save();
         Some(id)
     }
 
@@ -463,6 +504,19 @@ impl Session {
     /// Load a collection (Hurl or Postman JSON) from text into a new tab.
     /// Returns `true` on success.
     pub fn load_collection_text(
+        &mut self,
+        name: String,
+        content: &str,
+        path: Option<PathBuf>,
+    ) -> bool {
+        let loaded = self.insert_collection_text(name, content, path);
+        if loaded {
+            self.save();
+        }
+        loaded
+    }
+
+    fn insert_collection_text(
         &mut self,
         name: String,
         content: &str,
@@ -494,8 +548,95 @@ impl Session {
         } else {
             Status::Loaded
         });
-        self.save();
         true
+    }
+
+    /// Opens the files named on the command line: the collection into a tab, every environment into the
+    /// Global Environments list, and the first environment activated on the collection's tab (or on the
+    /// active tab when no collection is given). A tab already showing the collection is reused and
+    /// re-read from disk, unless it held unsaved edits before the restart, which are kept. An environment
+    /// already loaded from the same file is reloaded under its existing name, or kept as is when it has
+    /// unsaved edits. Does not persist; the caller
+    /// saves. Errors name the file that could not be read or parsed, or the environment when no collection
+    /// tab is active to take it.
+    pub fn open_startup_files(&mut self, files: &StartupFiles) -> Result<(), String> {
+        let collection_tab = files
+            .collection
+            .as_deref()
+            .map(|path| self.open_startup_collection(path))
+            .transpose()?;
+        let env_ids = files
+            .environments
+            .iter()
+            .map(|path| self.open_startup_environment(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (Some(&env_id), Some(env_path)) = (env_ids.first(), files.environments.first()) else {
+            return Ok(());
+        };
+        let target =
+            collection_tab.or(Some(self.active_tab).filter(|&ci| ci < self.collections.len()));
+        let col = target
+            .and_then(|ci| self.collections.get_mut(ci))
+            .ok_or_else(|| {
+                format!(
+                    "cannot activate '{}': no collection tab is active; pass -c",
+                    env_path.display()
+                )
+            })?;
+        col.env_id = Some(env_id);
+        col.invalidate_request_json();
+        Ok(())
+    }
+
+    fn open_startup_collection(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        let (path, content) = StartupFiles::read(path)?;
+        let existing = self.collections.iter().position(|c| {
+            c.workspace_root.is_none()
+                && c.path
+                    .as_deref()
+                    .is_some_and(|p| crate::environment::same_file(p, &path))
+        });
+        if let Some(ci) = existing.filter(|&ci| self.collections[ci].edited_before_restart) {
+            self.active_tab = ci;
+            return Ok(ci);
+        }
+        if !self.insert_collection_text(StartupFiles::stem(&path), &content, Some(path.clone())) {
+            return Err(self.startup_error(&path));
+        }
+        let Some(ci) = existing else {
+            return Ok(self.collections.len() - 1);
+        };
+        let mut fresh = self
+            .collections
+            .pop()
+            .expect("insert_collection_text pushed a tab");
+        fresh.env_id = self.collections[ci].env_id;
+        self.collections[ci] = fresh;
+        self.active_tab = ci;
+        Ok(ci)
+    }
+
+    fn open_startup_environment(&mut self, path: &std::path::Path) -> Result<u64, String> {
+        let (path, content) = StartupFiles::read(path)?;
+        let existing = self
+            .global_envs
+            .iter()
+            .find(|e| crate::environment::is_same_source(e, Some(&path), None));
+        if let Some(env) = existing.filter(|e| e.has_local_changes()) {
+            return Ok(env.id);
+        }
+        let name = existing.map_or_else(|| StartupFiles::stem(&path), |e| e.name.clone());
+        self.insert_environment_text(name, &content, Some(path.clone()), None)
+            .ok_or_else(|| self.startup_error(&path))
+    }
+
+    fn startup_error(&self, path: &std::path::Path) -> String {
+        let reason = self
+            .status
+            .as_ref()
+            .map(|s| s.text(&crate::i18n::Strings::for_language(&self.language)))
+            .unwrap_or_default();
+        format!("cannot open '{}': {reason}", path.display())
     }
 
     /// Append a fresh empty collection tab and make it active.
@@ -2187,5 +2328,275 @@ mod env_reload_tests {
         s.load_environment_text("dev".into(), "TOKEN=b\n", None, None)
             .expect("loaded");
         assert_eq!(s.global_envs.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "paperboy_startup_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn collection_only(path: &std::path::Path) -> StartupFiles {
+        StartupFiles {
+            collection: Some(path.to_path_buf()),
+            environments: Vec::new(),
+        }
+    }
+
+    fn restarted(s: &Session) -> Session {
+        let mut back = Session::default();
+        back.apply_persisted(s.to_persisted());
+        back
+    }
+
+    fn tab_for(s: &Session, path: &std::path::Path) -> usize {
+        s.collections
+            .iter()
+            .position(|c| c.path.as_deref() == Some(path))
+            .expect("tab for path")
+    }
+
+    #[test]
+    fn a_restored_tab_whose_file_changed_on_disk_is_reread_in_place_and_keeps_its_environment() {
+        let dir = tmp("reread");
+        let path = dir.join("api.hurl");
+        std::fs::write(&path, "GET https://h/a\n").unwrap();
+        let mut s = Session::default();
+        s.open_startup_files(&collection_only(&path)).unwrap();
+        let env = s
+            .load_environment_text("dev".into(), "HOST=dev\n", None, None)
+            .unwrap();
+        s.collections[s.active_tab].env_id = Some(env);
+        s.active_tab = 0;
+        std::fs::write(&path, "GET https://h/changed\n\nGET https://h/b\n").unwrap();
+        let mut s = restarted(&s);
+        let ci = tab_for(&s, &path);
+        let tabs = s.collections.len();
+        assert!(s.collections[ci].has_unsaved_edits());
+
+        s.open_startup_files(&collection_only(&path)).unwrap();
+
+        assert_eq!(s.collections.len(), tabs);
+        assert_eq!(s.active_tab, ci);
+        assert_eq!(s.collections[ci].entries.len(), 2);
+        assert!(s.collections[ci].to_hurl().contains("https://h/changed"));
+        assert!(!s.collections[ci].has_unsaved_edits());
+        assert_eq!(s.collections[ci].env_id, Some(s.global_envs[0].id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restored_tab_with_unsaved_edits_keeps_the_edits() {
+        let dir = tmp("dirty");
+        let path = dir.join("api.hurl");
+        std::fs::write(&path, "GET https://h/a\n").unwrap();
+        let mut s = Session::default();
+        s.open_startup_files(&collection_only(&path)).unwrap();
+        let ci = s.active_tab;
+        s.collections[ci].entries[0]
+            .generators
+            .push(("nonce".into(), "uuid".into()));
+        s.collections[ci].entries[0].mark_edited();
+        std::fs::write(&path, "GET https://h/a\n\nGET https://h/b\n").unwrap();
+        let mut s = restarted(&s);
+        let ci = tab_for(&s, &path);
+        let tabs = s.collections.len();
+        s.active_tab = 0;
+
+        s.open_startup_files(&collection_only(&path)).unwrap();
+
+        assert_eq!(s.collections.len(), tabs);
+        assert_eq!(s.active_tab, ci);
+        assert_eq!(s.collections[ci].entries.len(), 1);
+        assert!(s.collections[ci].entries[0].modified);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restored_tab_with_an_unsaved_delete_keeps_it() {
+        let dir = tmp("deleted");
+        let path = dir.join("api.hurl");
+        std::fs::write(&path, "GET https://h/a\n\nGET https://h/b\n").unwrap();
+        let mut s = Session::default();
+        s.open_startup_files(&collection_only(&path)).unwrap();
+        let ci = s.active_tab;
+        s.collections[ci].remove_entry_recording_undo(1).unwrap();
+        assert!(s.collections[ci].structure_modified);
+        let mut s = restarted(&s);
+        let ci = tab_for(&s, &path);
+
+        s.open_startup_files(&collection_only(&path)).unwrap();
+
+        assert_eq!(s.collections[ci].entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unsaved_delete_in_a_state_file_that_predates_the_flag_is_kept() {
+        let dir = tmp("legacy");
+        let path = dir.join("api.hurl");
+        std::fs::write(&path, "GET https://h/a\n\nGET https://h/b\n").unwrap();
+        let mut s = Session::default();
+        s.open_startup_files(&collection_only(&path)).unwrap();
+        let ci = s.active_tab;
+        s.collections[ci].remove_entry_recording_undo(1).unwrap();
+        let mut state = s.to_persisted();
+        state
+            .tabs
+            .iter_mut()
+            .for_each(|t| t.unsaved_structure = None);
+        let mut s = Session::default();
+        s.apply_persisted(state);
+        let ci = tab_for(&s, &path);
+
+        s.open_startup_files(&collection_only(&path)).unwrap();
+
+        assert_eq!(s.collections[ci].entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reloaded_environment_keeps_its_name() {
+        let dir = tmp("envname");
+        let env = dir.join("dev.vars");
+        std::fs::write(&env, "HOST=dev\n").unwrap();
+        let files = StartupFiles {
+            collection: None,
+            environments: vec![env],
+        };
+        let mut s = Session::default();
+        s.open_startup_files(&files).unwrap();
+        s.global_envs[0].name = "dev (2)".into();
+
+        s.open_startup_files(&files).unwrap();
+
+        assert_eq!(s.global_envs.len(), 1);
+        assert_eq!(s.global_envs[0].name, "dev (2)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restored_environment_with_unsaved_edits_keeps_the_edits() {
+        let dir = tmp("envedit");
+        let env = dir.join("dev.vars");
+        std::fs::write(&env, "HOST=dev\n").unwrap();
+        let files = StartupFiles {
+            collection: None,
+            environments: vec![env.clone()],
+        };
+        let mut s = Session::default();
+        s.open_startup_files(&files).unwrap();
+        s.global_envs[0].vars[0].raw = "edited".into();
+        std::fs::write(&env, "HOST=disk\n").unwrap();
+        let mut back = restarted(&s);
+
+        back.open_startup_files(&files).unwrap();
+
+        assert_eq!(back.global_envs.len(), 1);
+        assert_eq!(back.global_envs[0].vars[0].raw, "edited");
+        assert!(back.pending_environment_reload.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_environment_with_no_collection_tab_to_take_it_is_an_error() {
+        let dir = tmp("notab");
+        let env = dir.join("dev.vars");
+        std::fs::write(&env, "HOST=dev\n").unwrap();
+        let mut s = Session::default();
+        s.active_tab = s.collections.len();
+
+        let err = s
+            .open_startup_files(&StartupFiles {
+                collection: None,
+                environments: vec![env],
+            })
+            .unwrap_err();
+
+        assert!(err.contains("dev.vars"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_environment_is_activated_on_the_collection_tab() {
+        let dir = tmp("activate");
+        let col = dir.join("api.hurl");
+        let prod = dir.join("prod.vars");
+        let dev = dir.join("dev.vars");
+        std::fs::write(&col, "GET https://h/a\n").unwrap();
+        std::fs::write(&prod, "HOST=prod\n").unwrap();
+        std::fs::write(&dev, "HOST=dev\n").unwrap();
+        let mut s = Session::default();
+
+        s.open_startup_files(&StartupFiles {
+            collection: Some(col),
+            environments: vec![prod, dev],
+        })
+        .unwrap();
+
+        let ci = s.active_tab;
+        assert_ne!(ci, 0);
+        assert_eq!(s.global_envs.len(), 2);
+        let prod_id = s
+            .global_envs
+            .iter()
+            .find(|e| e.name == "prod")
+            .map(|e| e.id);
+        assert_eq!(s.collections[ci].env_id, prod_id);
+        assert_eq!(s.collections[0].env_id, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_a_collection_the_environment_is_activated_on_the_active_tab() {
+        let dir = tmp("active");
+        let env = dir.join("dev.vars");
+        std::fs::write(&env, "HOST=dev\n").unwrap();
+        let mut s = Session::default();
+        s.collections[0].env_id = Some(7);
+
+        s.open_startup_files(&StartupFiles {
+            collection: None,
+            environments: vec![env],
+        })
+        .unwrap();
+
+        assert_eq!(
+            s.collections[s.active_tab].env_id,
+            Some(s.global_envs[0].id)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_or_unparseable_file_is_an_error_naming_it() {
+        let dir = tmp("bad");
+        let missing = dir.join("missing.hurl");
+        let not_env = dir.join("bad.vars");
+        std::fs::write(&not_env, "this is not an environment\n").unwrap();
+        let mut s = Session::default();
+
+        let err = s
+            .open_startup_files(&collection_only(&missing))
+            .unwrap_err();
+        assert!(err.contains("missing.hurl"), "{err}");
+        let err = s
+            .open_startup_files(&StartupFiles {
+                collection: None,
+                environments: vec![not_env],
+            })
+            .unwrap_err();
+        assert!(err.contains("bad.vars"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

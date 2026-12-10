@@ -37,7 +37,12 @@ use draw::draw;
 use tui_panel_select::TerminalGuard;
 
 /// Entry point: set up the terminal, run the loop, and restore on exit.
-pub fn run() -> io::Result<()> {
+pub fn run(startup: &crate::session::StartupFiles) -> io::Result<()> {
+    let mut app = TuiApp::restored();
+    if !startup.is_empty() {
+        app.open_startup_files(startup).map_err(io::Error::other)?;
+    }
+
     let mut terminal = ratatui::init();
 
     // Enable mouse capture (so drag selections can be scoped to a single panel
@@ -62,7 +67,6 @@ pub fn run() -> io::Result<()> {
         ratatui::crossterm::terminal::SetTitle(crate::i18n::APP_NAME)
     );
 
-    let mut app = TuiApp::restored();
     app.enhanced_keys = enhanced;
     // A window is rarely a whole number of rows tall, and the part-row at the
     // bottom belongs to the terminal, not to us: it keeps the emulator's own
