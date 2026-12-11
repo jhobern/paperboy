@@ -62,7 +62,7 @@
 use std::collections::HashMap;
 
 /// The outside world a generator is allowed to touch: the clock, the random
-/// number source, and the run's counters.
+/// number source, files, and the run's counters.
 ///
 /// Injected rather than called directly so tests are deterministic — the same
 /// reason `Importer` holds its clock (see `postman_import.rs`). A signature is
@@ -161,6 +161,11 @@ pub trait GenSource {
     fn request(&self) -> Option<&RequestFacts> {
         None
     }
+
+    /// File access is deferred by editor checks; only a live source reads bytes.
+    fn read_file(&self, _path: &str) -> Option<std::io::Result<Vec<u8>>> {
+        None
+    }
 }
 
 /// Why a generator couldn't be evaluated. Every variant names the row, because
@@ -178,8 +183,8 @@ pub enum GenError {
     Syntax { name: String, detail: String },
     /// No such function.
     UnknownFunction { name: String, function: String },
-    /// A function that reads the request was used where there is no request to
-    /// read: the wizard's live check, or a `[Gen]` block evaluated on its own.
+    /// A function needs live request or file access unavailable in this source,
+    /// such as the wizard's live check.
     ///
     /// Its own variant rather than an empty answer, because the functions it
     /// guards are the ones used to *sign* a request -- an `hmac_sha256` over a
@@ -230,10 +235,6 @@ pub enum GenError {
 impl GenError {
     /// The generator row the error belongs to.
     ///
-    /// Only the tests need this — the status line renders each variant in full,
-    /// naming the row as part of the sentence — but it is the natural accessor
-    /// for the enum, so it stays rather than being open-coded in every test.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn row(&self) -> &str {
         match self {
             GenError::Empty { name }
@@ -265,6 +266,20 @@ enum Expr {
     Reference(String),
     /// A function call.
     Call { function: String, args: Vec<Expr> },
+}
+
+/// Whether an expression reads files, including inside nested calls.
+pub fn reads_file(expression: &str) -> bool {
+    fn walk(expr: &Expr) -> bool {
+        match expr {
+            Expr::Call { function, args } => function == "base64_file" || args.iter().any(walk),
+            Expr::Reference(name) => name == "base64_file",
+            _ => false,
+        }
+    }
+    Parser::new(expression)
+        .parse_all()
+        .is_ok_and(|expr| walk(&expr))
 }
 
 // ── Parsing ─────────────────────────────────────────────────────────────
@@ -493,6 +508,7 @@ fn is_name_char(c: char) -> bool {
 #[derive(Default)]
 pub struct SystemSource {
     request: Option<RequestFacts>,
+    file_root: Option<std::path::PathBuf>,
 }
 
 impl SystemSource {
@@ -504,7 +520,13 @@ impl SystemSource {
     pub fn for_request(facts: RequestFacts) -> Self {
         Self {
             request: Some(facts),
+            ..Self::default()
         }
+    }
+
+    pub fn with_file_root(mut self, root: Option<&std::path::Path>) -> Self {
+        self.file_root = root.map(std::path::Path::to_path_buf);
+        self
     }
 }
 
@@ -531,6 +553,17 @@ impl GenSource for SystemSource {
 
     fn request(&self) -> Option<&RequestFacts> {
         self.request.as_ref()
+    }
+
+    fn read_file(&self, path: &str) -> Option<std::io::Result<Vec<u8>>> {
+        let path = self
+            .file_root
+            .as_deref()
+            .unwrap_or(std::path::Path::new("."))
+            .join(path);
+        Some(std::fs::read(&path).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        }))
     }
 
     fn counter(&self, name: &str) -> u64 {
@@ -974,6 +1007,20 @@ fn call(
             arity("1", args.len() == 1)?;
             Ok(b64(args[0].as_bytes(), false))
         }
+        "base64_file" => {
+            arity("1", args.len() == 1)?;
+            if args[0].is_empty() {
+                return Err(bad("the file path is empty".to_string()));
+            }
+            let bytes = src
+                .read_file(&args[0])
+                .ok_or_else(|| GenError::NoRequest {
+                    name: row.to_string(),
+                    function: function.to_string(),
+                })?
+                .map_err(|error| bad(error.to_string()))?;
+            Ok(b64(&bytes, false))
+        }
         "base64url" => {
             arity("1", args.len() == 1)?;
             Ok(b64(args[0].as_bytes(), true))
@@ -1215,6 +1262,13 @@ pub const FUNCTIONS: &[GenFunction] = &[
     GenFunction {
         name: "base64_decode",
         signature: "base64_decode(text)",
+        min_args: 1,
+        max_args: Some(1),
+        examples: &[],
+    },
+    GenFunction {
+        name: "base64_file",
+        signature: "base64_file(path)",
         min_args: 1,
         max_args: Some(1),
         examples: &[],

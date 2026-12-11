@@ -1332,6 +1332,19 @@ fn input_hashes(
             entry: &crate::hurl::HurlEntry,
             vars: &HashMap<String, String>,
         ) -> crate::hurl::RunOutput {
+            // Generator paths can depend on live values. Reusing saved rows
+            // without fingerprinting those bytes would silently reuse stale input.
+            if entry
+                .generators
+                .iter()
+                .any(|(_, expression)| crate::generators::reads_file(expression))
+            {
+                *self.error.lock().unwrap() = Some(
+                    "native saved runs do not yet support base64_file generators; run without native state"
+                        .into(),
+                );
+                return super::run::DryRunner.run(entry, vars);
+            }
             let url = crate::environment::substitute(&entry.url, vars);
             let origin = url.split_once("://").map(|(scheme, rest)| {
                 format!(
@@ -2543,6 +2556,25 @@ mod tests {
                 .unwrap_err()
                 .contains("case key")
         );
+    }
+
+    #[test]
+    fn saved_base64_file_inputs_are_refused_instead_of_reusing_unhashed_bytes() {
+        let mut entries = entries();
+        entries[1].generators = vec![(
+            "image".into(),
+            r#"json_string(base64_file("image.bin"))"#.into(),
+        )];
+        let ctx = context(&entries, &DryRunner);
+        let flow =
+            super::super::parser::parse_flow("FOR case_id IN [\"a\"]\nREPORT REQUEST check\nEND")
+                .unwrap();
+        let shape = run_flow_raw(&flow, &ctx);
+        let error = input_hashes(&flow, &ctx, &shape).unwrap_err();
+        assert!(error.contains("base64_file"), "{error}");
+        entries[1].generators[0].1 = r#"json_string("base64_file")"#.into();
+        let ctx = context(&entries, &DryRunner);
+        assert!(input_hashes(&flow, &ctx, &shape).is_ok());
     }
 
     #[test]

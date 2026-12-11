@@ -681,12 +681,23 @@ braces, because the value doesn't exist yet.
 |---|---|
 | Time | `timestamp`, `timestamp_ms`, `iso8601`, `date(fmt)` (strftime, UTC) |
 | Random | `uuid`, `counter`, `random_int(lo, hi)`, `random_hex(n)`, `random_alnum(n)`, `random_base64(n)` |
-| Encoding | `base64`, `base64url`, `base64_decode`, `hex`, `urlencode`, `urldecode`, `json_string` |
+| Encoding | `base64`, `base64_file`, `base64url`, `base64_decode`, `hex`, `urlencode`, `urldecode`, `json_string` |
 | Hashes | `md5`, `sha1`, `sha256`, `sha512` |
 | MACs | `hmac_sha1(key, msg)`, `hmac_sha256`, `hmac_sha512` |
 | Text | `concat(…)`, `upper`, `lower`, `trim`, `split(text, sep, n)`, `regex(text, pattern)` |
 | JSON | `jsonpath(text, path)` |
 | Request | `method`, `url`, `path`, `query`, `header(name)`, `body`, `request_name` |
+
+`base64_file(path)` reads a local file as binary and returns standard padded
+base64 without line breaks. Relative paths start at the collection folder
+(or the working directory for an unsaved collection); absolute paths also work.
+For example, `image = base64_file(image_path)` can read `image_path` from a
+PaperTrail CSV row, then a JSON body can use `"Image": "{{image}}"`. Empty
+paths and unreadable files fail before sending; an empty file encodes to an
+empty string. Editor checks and report dry runs do not read these files.
+Native saved/resumable runs currently reject this function rather than reuse
+results without fingerprinting the generated file inputs; ordinary reports
+and collection runs support it.
 
 `jsonpath(text, path)` reads a value out of a JSON document the block already
 has in hand — this request's own `body()`, or a response an earlier request

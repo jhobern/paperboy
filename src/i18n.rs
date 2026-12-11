@@ -1129,6 +1129,7 @@ strings! {
     gen_desc_random_alnum => "Random letters and digits, that many characters.", "Des lettres et des chiffres aléatoires, autant de caractères.", "Tilfældige bogstaver og tal, så mange tegn.";
     gen_desc_random_base64 => "That many random bytes, base64-encoded.", "Autant d'octets aléatoires, encodés en base64.", "Så mange tilfældige bytes, base64-kodet.";
     gen_desc_base64 => "Base64-encodes the text.", "Encode le texte en base64.", "Base64-koder teksten.";
+    gen_desc_base64_file => "Reads a file and base64-encodes its bytes. Relative paths start at the collection folder.", "Lit un fichier et encode ses octets en base64. Les chemins relatifs partent du dossier de la collection.", "Læser en fil og base64-koder dens bytes. Relative stier starter i samlingens mappe.";
     gen_desc_base64url => "Base64-encodes the text, URL-safe alphabet.", "Encode le texte en base64, alphabet compatible URL.", "Base64-koder teksten med URL-sikkert alfabet.";
     gen_desc_base64_decode => "Decodes base64 back to text.", "Décode du base64 en texte.", "Afkoder base64 tilbage til tekst.";
     gen_desc_hex => "The text's bytes as hex digits.", "Les octets du texte en hexadécimal.", "Tekstens bytes som hex-cifre.";
@@ -2028,6 +2029,7 @@ impl Strings {
             "random_alnum" => self.gen_desc_random_alnum,
             "random_base64" => self.gen_desc_random_base64,
             "base64" => self.gen_desc_base64,
+            "base64_file" => self.gen_desc_base64_file,
             "base64url" => self.gen_desc_base64url,
             "base64_decode" => self.gen_desc_base64_decode,
             "hex" => self.gen_desc_hex,

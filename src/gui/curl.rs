@@ -89,7 +89,7 @@ fn command(
     if base.is_unreadable() || base.body_form_conflict() {
         return Err(s.gui_curl_invalid_request.to_string());
     }
-    let (vars, errors) = request::effective_vars_reporting(base, vars);
+    let (vars, errors) = request::effective_vars_reporting(base, vars, root);
     if !errors.is_empty() {
         return Err(Status::GeneratorErrors(errors).text(s));
     }
