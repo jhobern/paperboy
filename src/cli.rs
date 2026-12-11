@@ -251,8 +251,11 @@ pub fn run(collection_path: String, env_path: Option<String>, batch: bool) -> i3
                 )
             );
         }
-        let blocks =
-            crate::request::expand_batch_generators(&gen_entries, &vars, &SystemSource::new());
+        let blocks = crate::request::expand_batch_generators(
+            &gen_entries,
+            &vars,
+            &SystemSource::new().with_file_root(file_root),
+        );
         for (title, errors) in &blocks.errors {
             report_gen(title, errors);
         }
@@ -324,7 +327,8 @@ pub fn run(collection_path: String, env_path: Option<String>, batch: bool) -> i3
                 let errors = crate::generators::expand(
                     &entry.generators,
                     &mut merged,
-                    &SystemSource::for_request(crate::generators::RequestFacts::of(entry)),
+                    &SystemSource::for_request(crate::generators::RequestFacts::of(entry))
+                        .with_file_root(file_root),
                 );
                 // Reported once per request however often it repeats, so a
                 // `[Options] retry` does not print the same typo five times.

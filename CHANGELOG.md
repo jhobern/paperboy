@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases before 0.1.2 predate this changelog and are not recorded here.
 
 
+## [0.10.3] - 2026-12-11
+
+### Added
+
+- Request generators support `base64_file(path)` for sending local binary files
+  inside JSON bodies. Relative paths resolve from the collection folder;
+  unreadable files fail the request before it is sent.
+
 ## [0.10.2] - 2026-12-11
 
 ### Added

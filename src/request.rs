@@ -691,13 +691,15 @@ pub(crate) fn to_run_entry(base: &HurlEntry, resolved: ResolvedRequest) -> HurlE
 pub fn effective_vars_reporting<'a>(
     base: &HurlEntry,
     vars: &'a HashMap<String, String>,
+    file_root: Option<&std::path::Path>,
 ) -> (Cow<'a, HashMap<String, String>>, Vec<GenError>) {
     // The source is told which request it is working for, so a block can sign
     // or record what is about to be sent (`body()`, `url()`, `header(..)`).
     effective_vars_with(
         base,
         vars,
-        &crate::generators::SystemSource::for_request(crate::generators::RequestFacts::of(base)),
+        &crate::generators::SystemSource::for_request(crate::generators::RequestFacts::of(base))
+            .with_file_root(file_root),
     )
 }
 
@@ -860,7 +862,7 @@ pub fn run_resolved_entry_watching(
             Vec::new(),
         );
     }
-    let (vars, gen_errors) = effective_vars_reporting(base, vars);
+    let (vars, gen_errors) = effective_vars_reporting(base, vars, file_root);
     // A failed `[Gen]` row is left unbound, so going on would send the request
     // with `{{sig}}` where the signature should be — a 401 whose cause is three
     // screens away. The interactive send refuses for this reason; a report run
@@ -1194,7 +1196,7 @@ pub fn run_all_entries(
             let blocks = expand_batch_generators(
                 &run_entries,
                 &vars,
-                &crate::generators::SystemSource::new(),
+                &crate::generators::SystemSource::new().with_file_root(file_root.as_deref()),
             );
             // A failed block stops the whole batch, because batch cannot stop
             // less than that: it is one Hurl call over the whole file, so
@@ -1293,7 +1295,8 @@ pub fn run_all_entries(
                         &mut merged,
                         &crate::generators::SystemSource::for_request(
                             crate::generators::RequestFacts::of(entry),
-                        ),
+                        )
+                        .with_file_root(file_root.as_deref()),
                     );
                     // A block that failed leaves its name unbound, and the
                     // environment (or an earlier capture) may well bind the
@@ -2247,7 +2250,24 @@ fn describe_generator_errors(
     // Deterministic is not the same as free, though: this runs on the way to
     // every send, and a `counter` advanced by being asked about would count
     // each send twice (1, 3, 5). `DryRunSource` reads the counter instead.
-    effective_vars_with(entry, &vars, &crate::generators::DryRunSource).1
+    // File contents are only available at send time. Suppress the deferred
+    // read and its dependent rows, without hiding independent expression errors.
+    let mut deferred = std::collections::HashSet::new();
+    effective_vars_with(entry, &vars, &crate::generators::DryRunSource)
+        .1
+        .into_iter()
+        .filter(|error| {
+            let skip = match error {
+                GenError::NoRequest { function, .. } => function == "base64_file",
+                GenError::FailedDependency { reference, .. } => deferred.contains(reference),
+                _ => false,
+            };
+            if skip {
+                deferred.insert(error.row().to_string());
+            }
+            !skip
+        })
+        .collect()
 }
 
 /// Render placeholder problems for a status message. A truncation says what it
@@ -3426,7 +3446,7 @@ mod tests {
         let entry = param_entry("FILE", "./samples/invoice.pdf");
         let vars = HashMap::new();
 
-        let effective = effective_vars_reporting(&entry, &vars).0;
+        let effective = effective_vars_reporting(&entry, &vars, None).0;
 
         assert_eq!(
             effective.get("FILE"),
@@ -3448,7 +3468,7 @@ mod tests {
         let entry = param_entry("FILE", "./samples/invoice.pdf");
         let vars = HashMap::from([("FILE".to_string(), "./inbox/real.pdf".to_string())]);
 
-        let effective = effective_vars_reporting(&entry, &vars).0;
+        let effective = effective_vars_reporting(&entry, &vars, None).0;
 
         assert_eq!(effective.get("FILE"), Some(&"./inbox/real.pdf".to_string()));
     }
@@ -3521,7 +3541,7 @@ mod tests {
             .push(KvRow::new("variable", "DOC={{SAMPLES}}/invoice.pdf"));
         let vars = HashMap::from([("ROOT".to_string(), "/srv".to_string())]);
 
-        let effective = effective_vars_reporting(&entry, &vars).0;
+        let effective = effective_vars_reporting(&entry, &vars, None).0;
 
         assert_eq!(effective.get("SAMPLES"), Some(&"/srv/samples".to_string()));
         assert_eq!(
@@ -3560,7 +3580,7 @@ mod tests {
         let vars = HashMap::from([("TOKEN".to_string(), "abc".to_string())]);
 
         assert!(matches!(
-            effective_vars_reporting(&entry, &vars).0,
+            effective_vars_reporting(&entry, &vars, None).0,
             std::borrow::Cow::Borrowed(_)
         ));
     }
@@ -3607,6 +3627,89 @@ mod tests {
             error.contains("hmac_sha526"),
             "and the reason names the row's fault: {error}"
         );
+    }
+
+    #[test]
+    fn base64_file_generators_read_binary_paths_relative_to_the_collection() {
+        let root = std::env::temp_dir().join(format!(
+            "paperboy-base64-file-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("image data.bin");
+        std::fs::write(&path, [0, 255, 65, 128]).unwrap();
+        let (port, seen) = recording_server(1);
+        let entry = HurlEntry {
+            method: "GET".into(),
+            url: format!("http://127.0.0.1:{port}/"),
+            headers: vec![KvRow::new("X-Image", "{{image}}")],
+            generators: vec![("image".into(), "base64_file(image_path)".into())],
+            ..Default::default()
+        };
+        let mut vars = HashMap::from([("image_path".into(), "image data.bin".into())]);
+        let out = run_resolved_entry(&entry, &vars, Some(&root), &[]);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(seen.lock().unwrap()[0].contains("X-Image: AP9BgA=="));
+
+        vars.insert("image_path".into(), path.to_str().unwrap().into());
+        let (bound, errors) = effective_vars_reporting(&entry, &vars, Some(&root.join("other")));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(bound["image"], "AP9BgA==");
+
+        std::fs::write(&path, []).unwrap();
+        let (bound, errors) = effective_vars_reporting(&entry, &vars, Some(&root));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(bound["image"], "");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn base64_file_errors_refuse_the_request_instead_of_sending_a_stale_value() {
+        let entry = HurlEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:9/".into(),
+            generators: vec![("image".into(), "base64_file(image_path)".into())],
+            ..Default::default()
+        };
+        for path in ["", "missing/paperboy-image-file.bin"] {
+            let vars = HashMap::from([
+                ("image_path".into(), path.into()),
+                ("image".into(), "stale value".into()),
+            ]);
+            let out = run_resolved_entry(&entry, &vars, Some(&std::env::temp_dir()), &[]);
+            assert!(out.entries.is_empty());
+            let error = out.error.expect("file failure must be reported");
+            assert!(error.contains("base64_file"), "{error}");
+            assert!(
+                error.contains(if path.is_empty() { "empty" } else { path }),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn base64_file_preflight_defers_io_but_keeps_independent_errors() {
+        let mut entry = HurlEntry {
+            generators: vec![
+                ("image".into(), r#"base64_file("missing/image.bin")"#.into()),
+                ("quoted".into(), "json_string(image)".into()),
+                ("encoded".into(), "base64(quoted)".into()),
+            ],
+            ..Default::default()
+        };
+        assert!(describe_generator_errors(&entry, None, &HashMap::new()).is_empty());
+        entry
+            .generators
+            .push(("invalid".into(), "base64_file()".into()));
+        assert!(matches!(
+            describe_generator_errors(&entry, None, &HashMap::new()).as_slice(),
+            [GenError::Arity { .. }]
+        ));
     }
 
     /// A pinned clock and "random" source, so a computed value can be asserted.
@@ -3809,7 +3912,7 @@ mod tests {
 
         // What a single send computes, for reference — this one always worked.
         let empty = HashMap::new();
-        let (vars, errs) = effective_vars_reporting(&e, &empty);
+        let (vars, errs) = effective_vars_reporting(&e, &empty, None);
         assert!(errs.is_empty(), "a single send resolves it: {errs:?}");
         let expected = vars["sig"].clone();
 
@@ -3951,7 +4054,7 @@ mod tests {
             (String::new(), String::new()),
         ];
         let vars = HashMap::new();
-        let (_, errors) = effective_vars_reporting(&e, &vars);
+        let (_, errors) = effective_vars_reporting(&e, &vars, None);
         assert!(
             errors.is_empty(),
             "a row the editor is still waiting on must not refuse the send: {errors:?}"
@@ -3969,8 +4072,8 @@ mod tests {
             r#"counter("request-test-counter")"#.to_string(),
         )];
         let empty = HashMap::new();
-        let first = effective_vars_reporting(&e, &empty).0["page"].clone();
-        let second = effective_vars_reporting(&e, &empty).0["page"].clone();
+        let first = effective_vars_reporting(&e, &empty, None).0["page"].clone();
+        let second = effective_vars_reporting(&e, &empty, None).0["page"].clone();
         assert_ne!(
             first, second,
             "two sends of the same request drew the same counter value ({first})"
@@ -3995,7 +4098,7 @@ mod tests {
         // The pre-flight check every send makes, twice over.
         assert!(generator_problems(&col, None).is_empty());
         assert!(generator_problems(&col, None).is_empty());
-        let sent = effective_vars_reporting(&col.entries[0], &empty).0["page"].clone();
+        let sent = effective_vars_reporting(&col.entries[0], &empty, None).0["page"].clone();
         assert_eq!(
             sent, "1",
             "the checks took the send's numbers: it drew {sent} rather than 1"
