@@ -42,6 +42,25 @@ pub(super) struct Location {
 }
 
 impl GuiApp {
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn sync_ready_badge(&mut self, set_badge: impl FnOnce(Option<&str>)) {
+        let count = self
+            .report_runs
+            .values()
+            .filter(|run| run.ready.is_some() && run.location.is_some())
+            .count()
+            + usize::from(
+                self.report_editor
+                    .as_ref()
+                    .is_some_and(|ed| ed.ready.is_some()),
+            );
+        if self.ready_badge_count != Some(count) {
+            let label = (count > 0).then(|| count.to_string());
+            set_badge(label.as_deref());
+            self.ready_badge_count = Some(count);
+        }
+    }
+
     pub(super) fn update_parked_report_source(
         &mut self,
         report: &crate::report::Report,
@@ -57,6 +76,21 @@ impl GuiApp {
                 location.report.id = id;
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn set_dock_badge(label: Option<&str>) {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::NSApplication;
+        use objc2_foundation::NSString;
+
+        // Called only by eframe's native UI callback, never by report workers or
+        // headless render tests: AppKit requires the application's main thread.
+        let main_thread = MainThreadMarker::new().expect("the GUI runs on the main thread");
+        let label = label.map(NSString::from_str);
+        NSApplication::sharedApplication(main_thread)
+            .dockTile()
+            .setBadgeLabel(label.as_deref());
     }
 
     fn ready_results(&self) -> Vec<(RunKey, Ready, Location)> {
@@ -135,6 +169,60 @@ mod tests {
                 ..Default::default()
             },
             |ui| super::super::report_editor::ui(app, ui),
+        );
+    }
+
+    #[test]
+    fn dock_badge_tracks_unread_results_and_clears_after_viewing() {
+        let mut app = app();
+        let mut labels = Vec::new();
+        let mut sync = |app: &mut GuiApp| {
+            app.sync_ready_badge(|label| labels.push(label.map(str::to_owned)));
+            assert_eq!(app.ready_badge_count, Some(app.ready_results().len()));
+        };
+        sync(&mut app);
+        sync(&mut app);
+
+        app.open_report_editor(ReportOrigin::Workspace, report("/workspace/one.trail"));
+        let (handle, tx) = test_handle();
+        app.report_editor.as_mut().unwrap().run = Some(handle);
+        sync(&mut app); // A running report is not ready.
+        tx.send(RunUpdate::Done(result())).unwrap();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, false);
+        sync(&mut app);
+        sync(&mut app);
+
+        app.close_report_editor();
+        sync(&mut app); // Parking a result must not duplicate it.
+        app.open_report_editor(ReportOrigin::Workspace, report("/workspace/two.trail"));
+        let (handle, tx) = test_handle();
+        app.report_editor.as_mut().unwrap().run = Some(handle);
+        app.close_report_editor();
+        tx.send(RunUpdate::Done(result())).unwrap();
+        let second = RunKey::Path("/workspace/two.trail".into());
+        app.report_runs.get_mut(&second).unwrap().pump();
+        sync(&mut app);
+
+        app.open_ready_result(&second);
+        sync(&mut app); // Navigation alone does not acknowledge the result.
+        frame(&mut app, &ctx, true);
+        sync(&mut app);
+        app.open_ready_result(&RunKey::Path("/workspace/one.trail".into()));
+        frame(&mut app, &ctx, true);
+        sync(&mut app);
+        sync(&mut app);
+
+        assert_eq!(
+            labels,
+            vec![
+                None,
+                Some("1".into()),
+                Some("2".into()),
+                Some("1".into()),
+                None
+            ],
+            "clear initially and at zero; update only when the unread count changes"
         );
     }
 

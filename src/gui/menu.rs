@@ -666,10 +666,13 @@ fn view_menu(app: &mut GuiApp, ui: &mut egui::Ui) {
     let (title, mnemonic) = (app.strings.gui_menu_view, app.strings.gui_menu_view_key);
     top_menu(app, ui, title, mnemonic, |app, ui| {
         if ui
-            .radio(!app.show_reports, app.strings.gui_request_response)
+            .radio(
+                !app.show_reports && app.report_editor.is_none(),
+                app.strings.gui_request_response,
+            )
             .clicked()
         {
-            app.show_reports = false;
+            app.show_request_view();
             ui.close();
         }
         if ui
@@ -2233,7 +2236,7 @@ fn apply_open(app: &mut GuiApp, kind: OpenKind, path: &Path) -> Result<(), Strin
         if path.is_dir() {
             app.session.open_workspace(path.to_path_buf());
             app.focus = super::Focus::List;
-            app.close_report_editor();
+            app.show_request_view();
             return Ok(());
         }
         return Err(app.strings.gui_not_a_folder.to_string());
@@ -2315,6 +2318,10 @@ fn apply_open(app: &mut GuiApp, kind: OpenKind, path: &Path) -> Result<(), Strin
         OpenKind::Workspace | OpenKind::Report | OpenKind::PostmanExport => unreachable!(),
     };
     if ok {
+        if kind == OpenKind::Collection {
+            app.show_request_view();
+            app.focus = super::Focus::List;
+        }
         // Only when the file overruled the menu entry -- a Postman export
         // opened through the dedicated entry went where it was asked to go.
         if asked != OpenKind::PostmanExport && asked != kind {
@@ -3288,6 +3295,47 @@ mod tests {
 
     fn app() -> GuiApp {
         GuiApp::for_test(Session::default())
+    }
+
+    #[test]
+    fn opening_a_collection_replaces_report_output_only_after_a_successful_load() {
+        super::super::requests::tests::redirect_saved_state();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api.hurl");
+        std::fs::write(&path, "GET https://example.com/health\n").unwrap();
+        let mut app = app();
+        app.open_report_editor(
+            super::super::report_editor::ReportOrigin::Workspace,
+            crate::report::Report::scratch("report"),
+        );
+        let ed = app.report_editor.as_mut().unwrap();
+        let key = ed.run_key();
+        ed.view = super::super::report_editor::EditorView::Results;
+        ed.result = Some(crate::report::model::ReportResult::default());
+        app.show_reports = true;
+        assert!(
+            apply_open(
+                &mut app,
+                OpenKind::Collection,
+                &dir.path().join("missing.hurl")
+            )
+            .is_err()
+        );
+        assert!(
+            app.report_editor.is_some(),
+            "a failed open must leave the report visible"
+        );
+        assert!(apply_open(&mut app, OpenKind::Collection, &path).is_ok());
+        assert_eq!(
+            app.session.collections[app.active_ci()].path.as_deref(),
+            Some(path.as_path())
+        );
+        assert!(app.report_editor.is_none());
+        assert!(!app.show_reports);
+        assert!(
+            app.report_runs[&key].result.is_some(),
+            "report output is parked, not lost"
+        );
     }
 
     #[test]

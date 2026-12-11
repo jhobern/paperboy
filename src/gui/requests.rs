@@ -611,6 +611,7 @@ pub fn ui(app: &mut GuiApp, ui: &mut egui::Ui) {
             col.entries.push(e);
             col.selected_entry = col.entries.len() - 1;
             col.invalidate_request_json();
+            app.show_request_view();
         }
     });
     ui.separator();
@@ -786,6 +787,7 @@ fn apply_actions(app: &mut GuiApp, ci: usize, actions: Actions) {
         col.selected_entry = i;
         col.list_cursor = i;
         col.invalidate_request_json();
+        app.show_request_view();
         app.focus = super::Focus::List;
     }
     if let Some(i) = actions.rename {
@@ -814,6 +816,7 @@ fn apply_actions(app: &mut GuiApp, ci: usize, actions: Actions) {
             col.entries.insert(i + 1, clone);
             col.selected_entry = i + 1;
             col.invalidate_request_json();
+            app.show_request_view();
         }
     }
     if let Some(i) = actions.revert
@@ -838,6 +841,7 @@ fn apply_actions(app: &mut GuiApp, ci: usize, actions: Actions) {
     }
     if let Some(i) = actions.run {
         app.session.collections[ci].selected_entry = i;
+        app.show_request_view();
         app.run_active();
     }
 }
@@ -2665,7 +2669,7 @@ fn apply_ws_action(app: &mut GuiApp, ci: usize, action: WsAction) {
             } else {
                 app.session.load_workspace_file(ci, path);
             }
-            app.close_report_editor();
+            app.show_request_view();
             app.focus = super::Focus::List;
             app.session.save();
         }
@@ -2688,7 +2692,7 @@ fn apply_ws_action(app: &mut GuiApp, ci: usize, action: WsAction) {
                 col.sync_folder_to_selected();
                 col.invalidate_request_json();
             }
-            app.close_report_editor();
+            app.show_request_view();
             app.focus = super::Focus::List;
             app.session.save();
         }
@@ -2705,7 +2709,7 @@ fn apply_ws_action(app: &mut GuiApp, ci: usize, action: WsAction) {
                 let n = app.session.collections[ci].entries.len();
                 app.session.collections[ci].selected_entry = idx.min(n.saturating_sub(1));
             }
-            app.close_report_editor();
+            app.show_request_view();
             app.session.save();
             app.run_active();
         }
@@ -3425,6 +3429,65 @@ pub(crate) mod tests {
         e.title = title.into();
         e.method = "GET".into();
         e
+    }
+
+    #[test]
+    fn selecting_a_request_leaves_report_output_and_preserves_its_work() {
+        redirect_saved_state();
+        for workspace in [false, true] {
+            let mut session = crate::session::Session::default();
+            session.collections[0].entries = vec![entry("Login"), entry("Logout")];
+            let mut app = GuiApp::for_test(session);
+            let mut report = crate::report::Report::scratch("report");
+            report.path = Some("/workspace/report.trail".into());
+            report.set_text("REPORT \"edited\" AS value\n");
+            app.open_report_editor(super::super::report_editor::ReportOrigin::Workspace, report);
+            let (handle, _tx) = super::super::report_run::test_handle();
+            let ed = app.report_editor.as_mut().unwrap();
+            let key = ed.run_key();
+            ed.view = super::super::report_editor::EditorView::Results;
+            ed.result = Some(crate::report::model::ReportResult {
+                rows: vec![crate::report::model::ReportRow::default()],
+                ..Default::default()
+            });
+            ed.run = Some(handle);
+            app.show_reports = true;
+
+            if workspace {
+                apply_ws_action(
+                    &mut app,
+                    0,
+                    WsAction::SelectRequest {
+                        collection: "/workspace/api.hurl".into(),
+                        idx: 1,
+                        loaded: true,
+                    },
+                );
+            } else {
+                apply_actions(
+                    &mut app,
+                    0,
+                    Actions {
+                        select: Some(1),
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(app.session.collections[0].selected_entry, 1);
+            assert!(app.report_editor.is_none());
+            assert!(
+                !app.show_reports,
+                "the report list must not obscure the request either"
+            );
+            let parked = &app.report_runs[&key];
+            assert!(!parked.run.as_ref().unwrap().cancelled());
+            assert_eq!(parked.result.as_ref().unwrap().rows.len(), 1);
+            assert!(
+                app.report_pending[std::path::Path::new("/workspace/report.trail")]
+                    .text
+                    .contains("edited")
+            );
+        }
     }
 
     #[test]

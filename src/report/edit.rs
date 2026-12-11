@@ -1546,7 +1546,7 @@ impl HeaderKind {
 }
 
 /// Every header directive the editors offer, in the order they are shown.
-pub(crate) fn header_specs() -> [HeaderSpec; 7] {
+pub(crate) fn header_specs() -> [HeaderSpec; 8] {
     [
         HeaderSpec {
             key: "collection",
@@ -1590,6 +1590,13 @@ pub(crate) fn header_specs() -> [HeaderSpec; 7] {
             kind: HeaderKind::Text,
             repeatable: false,
         },
+        HeaderSpec {
+            key: "diff_fields",
+            always_shown: false,
+            required: false,
+            kind: HeaderKind::Text,
+            repeatable: false,
+        },
         // Ground truth's vocabulary: one line per label class, so it repeats.
         HeaderSpec {
             key: "labels",
@@ -1611,6 +1618,7 @@ pub(crate) fn header_help(key: &str, s: &Strings) -> &'static str {
         "root" => s.chip_help_hdr_root,
         "baseline" => s.chip_help_hdr_baseline,
         "labels" => s.chip_help_hdr_labels,
+        "diff_fields" => s.chip_help_hdr_diff_fields,
         _ => s.chip_help_hdr_columns,
     }
 }

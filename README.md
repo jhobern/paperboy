@@ -943,6 +943,25 @@ query. Missing paths, invalid JSON, and malformed or unsupported query suffixes
 yield the usual no-match marker. This does not enable other Hurl filters.
 The evaluator is shared by the GUI, TUI and headless report runner.
 
+To limit the fields shown in report difference sections, add an optional header:
+
+```text
+# diff_fields: Overall, Raw.dfa_breakdown.detail_check, Raw.dfa_breakdown.photo_check
+```
+
+Use the reported field name (without the request alias), followed by the
+flattened JSON path shown in the comparison table. For example, a column
+`dfa_result.Raw` uses `Raw.checks.face`; a `columns:` display rename does not
+change that path. Selecting a parent such as `Raw.dfa_breakdown` includes all
+its children. Ordinary arrays use indices such as `Raw.items[0]`; lists of
+`{key, value}` entries use their keys, as in the difference table.
+
+Omit `diff_fields` to show everything. This only filters comparison and
+changed-field details in the GUI and HTML, the XLSX Differences sheet, and
+JSON's `differences` list. Full responses, raw `Result` cells, match decisions,
+truth scores, and summary statistics are unchanged. A selected field missing
+from one response still appears as a difference. Empty list entries are invalid.
+
 Reports can reuse uploaded document sessions or other prepared resources across
 runs with `CACHE` / `PERSIST`, and repair expired entries with
 `CACHE REFRESH` inside bounded `RECOVER RETRY(1)` blocks. See
