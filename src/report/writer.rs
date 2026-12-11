@@ -263,22 +263,24 @@ impl ReportWriter for JsonWriter {
             .rows
             .iter()
             .enumerate()
-            .filter_map(|(r, row)| match super::detail::comparison_section(row)? {
-                super::detail::DetailSection::Comparison {
-                    baseline,
-                    comparison,
-                    fields,
-                } => Some(serde_json::json!({
-                    "row": r,
-                    "baseline": baseline,
-                    "comparison": comparison,
-                    "fields": fields.iter().map(|f| serde_json::json!({
-                        "field": f.path,
-                        "baseline": f.baseline,
-                        "comparison": f.candidate,
-                    })).collect::<Vec<_>>(),
-                })),
-                _ => None,
+            .filter_map(|(r, row)| {
+                match super::detail::comparison_section(row, header.get("diff_fields"))? {
+                    super::detail::DetailSection::Comparison {
+                        baseline,
+                        comparison,
+                        fields,
+                    } => Some(serde_json::json!({
+                        "row": r,
+                        "baseline": baseline,
+                        "comparison": comparison,
+                        "fields": fields.iter().map(|f| serde_json::json!({
+                            "field": f.path,
+                            "baseline": f.baseline,
+                            "comparison": f.candidate,
+                        })).collect::<Vec<_>>(),
+                    })),
+                    _ => None,
+                }
             })
             .collect();
         if !differences.is_empty() {
@@ -713,6 +715,7 @@ impl ReportWriter for HtmlWriter {
                 r,
                 &all_columns,
                 &detail_columns,
+                header.get("diff_fields"),
                 &columns.iter().collect::<Vec<_>>(),
                 columns.len(),
             );
@@ -793,11 +796,12 @@ fn push_detail_row(
     r: usize,
     all_columns: &[OutputColumn],
     detail_columns: &[&OutputColumn],
+    diff_fields: Option<&str>,
     summary_columns: &[&OutputColumn],
     span: usize,
 ) {
     use super::detail::DetailSection;
-    let sections = super::detail::sections(result, r, all_columns, detail_columns);
+    let sections = super::detail::sections(result, r, all_columns, detail_columns, diff_fields);
     if sections.is_empty() {
         return;
     }
@@ -1764,7 +1768,7 @@ impl ReportWriter for XlsxWriter {
         if metrics.is_some() || !stats.is_empty() {
             write_metrics_sheet(&mut workbook, metrics.as_ref(), &stats)?;
         }
-        write_differences_sheet(&mut workbook, result, &columns)?;
+        write_differences_sheet(&mut workbook, result, &columns, header.get("diff_fields"))?;
         write_errors_sheet(&mut workbook, &result.errors)?;
 
         workbook.save_to_buffer().map_err(|e| e.to_string())
@@ -2042,6 +2046,7 @@ fn write_differences_sheet(
     workbook: &mut rust_xlsxwriter::Workbook,
     result: &ReportResult,
     columns: &[OutputColumn],
+    diff_fields: Option<&str>,
 ) -> Result<(), String> {
     use super::detail::DetailSection;
     use rust_xlsxwriter::{Color, Format, FormatAlign};
@@ -2049,14 +2054,16 @@ fn write_differences_sheet(
         .rows
         .iter()
         .enumerate()
-        .filter_map(|(r, row)| match super::detail::comparison_section(row)? {
-            DetailSection::Comparison {
-                baseline,
-                comparison,
-                fields,
-            } => Some((r, baseline, comparison, fields)),
-            _ => None,
-        })
+        .filter_map(
+            |(r, row)| match super::detail::comparison_section(row, diff_fields)? {
+                DetailSection::Comparison {
+                    baseline,
+                    comparison,
+                    fields,
+                } => Some((r, baseline, comparison, fields)),
+                _ => None,
+            },
+        )
         .collect();
     let Some((_, base_env, cand_env, _)) = diffs.first() else {
         return Ok(());
@@ -4301,6 +4308,31 @@ mod tests {
         assert!(html.contains("What differed from the baseline"), "{html}");
         assert!(html.contains("<th>Baseline (prod)</th><th>Comparison (staging)</th>"));
         assert!(html.contains("<tr class=\"chg\"><td>status</td><td>ok</td><td>err</td></tr>"));
+    }
+
+    #[test]
+    fn diff_fields_limit_exported_details_but_preserve_result_cells() {
+        let cell = r#"{"prod (baseline)":{"status":"ok","session":"old"},"staging":{"status":"err","session":"new"}}"#;
+        let result = ReportResult {
+            column_order: vec!["Result".into()],
+            rows: vec![row(&[("Result", cell)])],
+            ..Default::default()
+        };
+        let header = crate::report::parser::parse_flow("# diff_fields: status\nREPORT value\n")
+            .unwrap()
+            .header;
+        let html = String::from_utf8(HtmlWriter.write(&result, &header).unwrap()).unwrap();
+        let details = html.split("<section class=\"cmp\">").nth(1).unwrap();
+        assert!(details.contains("<td>status</td>"));
+        assert!(!details.contains("<td>session</td>"));
+        let json: serde_json::Value =
+            serde_json::from_slice(&JsonWriter.write(&result, &header).unwrap()).unwrap();
+        assert_eq!(json["rows"][0]["Result"], cell);
+        assert_eq!(
+            json["differences"][0]["fields"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(json["differences"][0]["fields"][0]["field"], "status");
     }
 
     /// Run-level errors are listed ahead of the table.

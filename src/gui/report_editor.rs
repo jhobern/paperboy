@@ -348,7 +348,7 @@ impl ReportEditor {
             ready: None,
             origin,
             report,
-            view: EditorView::Blocks,
+            view: EditorView::Source,
             flow: None,
             parse_error: None,
             parse_error_line: None,
@@ -3151,6 +3151,7 @@ fn dry_run_body(
         None,
         None,
         &preview_detail_cols,
+        preview.header.get("diff_fields"),
         &mut none,
         None,
         None,
@@ -4685,6 +4686,7 @@ fn results_view(ed: &mut ReportEditor, app: &mut GuiApp, ui: &mut egui::Ui) {
             states,
             Some(&visible),
             &detail_columns,
+            header.get("diff_fields"),
             &mut open_detail,
             Some(&mut ed.results_col_widths),
             Some(&mut ed.results_sort),
@@ -4722,6 +4724,7 @@ fn results_view(ed: &mut ReportEditor, app: &mut GuiApp, ui: &mut egui::Ui) {
             r,
             &columns,
             &detail_columns,
+            header.get("diff_fields"),
             &mut ed.results_textures,
             &mut ed.results_detail,
         );
@@ -4823,6 +4826,7 @@ fn detail_panel(
     r: usize,
     all_columns: &[crate::report::model::OutputColumn],
     detail_columns: &[&crate::report::model::OutputColumn],
+    diff_fields: Option<&str>,
     textures: &mut std::collections::HashMap<(usize, String), egui::TextureHandle>,
     open: &mut Option<usize>,
 ) {
@@ -4850,7 +4854,13 @@ fn detail_panel(
         .id_salt("pb_report_detail")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let sections = crate::report::detail::sections(result, r, all_columns, detail_columns);
+            let sections = crate::report::detail::sections(
+                result,
+                r,
+                all_columns,
+                detail_columns,
+                diff_fields,
+            );
             // Laid out across the pane rather than down it, exactly as the
             // interactive HTML export does: a picture beside its response body
             // is how the row is actually read, and stacking them buried the
@@ -4930,36 +4940,52 @@ fn detail_section(
                     .strong()
                     .color(th.accent),
             );
-            egui::Grid::new("pb_detail_comparison")
-                .striped(true)
-                .num_columns(3)
+            // A grid's natural width can exceed its layout column. Clip and
+            // scroll it locally rather than painting under the next picture.
+            egui::ScrollArea::horizontal()
+                .id_salt(("pb_detail_comparison_scroll", r))
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    // Each side's column names the environment it ran
-                    // against, because "Baseline" alone doesn't tell the
-                    // reader which server gave which answer.
-                    let head = |label: &str, env: &str| {
-                        if env.is_empty() {
-                            label.to_string()
-                        } else {
-                            format!("{label} ({env})")
-                        }
-                    };
-                    ui.label(RichText::new(app.strings.report_detail_field).color(th.dim));
-                    ui.label(
-                        RichText::new(head(app.strings.report_stats_baseline, &baseline))
-                            .color(th.dim),
-                    );
-                    ui.label(
-                        RichText::new(head(app.strings.report_stats_comparison, &comparison))
-                            .color(th.dim),
-                    );
-                    ui.end_row();
-                    for f in &fields {
-                        ui.label(&f.path);
-                        ui.colored_label(th.err, f.baseline.as_deref().unwrap_or("\u{2014}"));
-                        ui.colored_label(th.err, f.candidate.as_deref().unwrap_or("\u{2014}"));
-                        ui.end_row();
-                    }
+                    egui::Grid::new("pb_detail_comparison")
+                        .striped(true)
+                        .num_columns(3)
+                        .show(ui, |ui| {
+                            // Each side's column names the environment it ran
+                            // against, because "Baseline" alone doesn't tell the
+                            // reader which server gave which answer.
+                            let head = |label: &str, env: &str| {
+                                if env.is_empty() {
+                                    label.to_string()
+                                } else {
+                                    format!("{label} ({env})")
+                                }
+                            };
+                            ui.label(RichText::new(app.strings.report_detail_field).color(th.dim));
+                            ui.label(
+                                RichText::new(head(app.strings.report_stats_baseline, &baseline))
+                                    .color(th.dim),
+                            );
+                            ui.label(
+                                RichText::new(head(
+                                    app.strings.report_stats_comparison,
+                                    &comparison,
+                                ))
+                                .color(th.dim),
+                            );
+                            ui.end_row();
+                            for f in &fields {
+                                ui.label(&f.path);
+                                ui.colored_label(
+                                    th.err,
+                                    f.baseline.as_deref().unwrap_or("\u{2014}"),
+                                );
+                                ui.colored_label(
+                                    th.err,
+                                    f.candidate.as_deref().unwrap_or("\u{2014}"),
+                                );
+                                ui.end_row();
+                            }
+                        });
                 });
         }
         DetailSection::Diff { header, fields } => {
@@ -4968,20 +4994,25 @@ fn detail_section(
                     .strong()
                     .color(th.accent),
             );
-            egui::Grid::new(("pb_detail_diff", header))
-                .striped(true)
-                .num_columns(3)
+            egui::ScrollArea::horizontal()
+                .id_salt(("pb_detail_diff_scroll", r, header))
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for f in &fields {
-                        // Unchanged fields are kept and the changed
-                        // ones highlighted, so the reader can find
-                        // the field they care about either way.
-                        let col = if f.differs() { th.err } else { th.dim };
-                        ui.colored_label(col, &f.path);
-                        ui.colored_label(col, f.baseline.as_deref().unwrap_or("\u{2014}"));
-                        ui.colored_label(col, f.candidate.as_deref().unwrap_or("\u{2014}"));
-                        ui.end_row();
-                    }
+                    egui::Grid::new(("pb_detail_diff", header))
+                        .striped(true)
+                        .num_columns(3)
+                        .show(ui, |ui| {
+                            for f in &fields {
+                                // Unchanged fields are kept and the changed
+                                // ones highlighted, so the reader can find
+                                // the field they care about either way.
+                                let col = if f.differs() { th.err } else { th.dim };
+                                ui.colored_label(col, &f.path);
+                                ui.colored_label(col, f.baseline.as_deref().unwrap_or("\u{2014}"));
+                                ui.colored_label(col, f.candidate.as_deref().unwrap_or("\u{2014}"));
+                                ui.end_row();
+                            }
+                        });
                 });
         }
     }
@@ -5825,6 +5856,7 @@ fn results_grid(
     states: Option<&[RowState]>,
     visible: Option<&[usize]>,
     detail_columns: &[&crate::report::model::OutputColumn],
+    diff_fields: Option<&str>,
     open_detail: &mut Option<usize>,
     mut overrides: Option<&mut ColumnWidths>,
     mut sort: Option<&mut Option<(String, bool)>>,
@@ -5840,7 +5872,8 @@ fn results_grid(
     let expandable: std::collections::HashSet<usize> = (0..result.rows.len())
         .filter(|&r| {
             !result.pending.contains(&r)
-                && !crate::report::detail::sections(result, r, columns, detail_columns).is_empty()
+                && !crate::report::detail::sections(result, r, columns, detail_columns, diff_fields)
+                    .is_empty()
         })
         .collect();
     // The expander column is offered whenever a row *could* have something to
@@ -12409,7 +12442,8 @@ mod tests {
         // and not here, the GUI would quietly be unable to set it.
         let flow = crate::report::parse_flow(
             "# collection: c.hurl\n# output: o.csv\n# environment: dev\n# root: /r\n\
-             # baseline: b.baseline\n# columns: a,b\n# labels: Pass = ok\nREQUEST login\n",
+             # baseline: b.baseline\n# columns: a,b\n# labels: Pass = ok\n\
+             # diff_fields: Raw.checks\nREQUEST login\n",
         )
         .expect("fixture parses");
         let specs = header_specs();
@@ -15144,11 +15178,11 @@ mod results_render_tests {
             .insert("Body".to_string(), "{\"a\":1}".to_string());
         let (grid, detail) = crate::report::detail::split_columns(&columns);
         assert!(
-            crate::report::detail::sections(&result, 0, &grid, &detail).is_empty(),
+            crate::report::detail::sections(&result, 0, &grid, &detail, None).is_empty(),
             "the row with a blank body has nothing to show"
         );
         assert!(
-            !crate::report::detail::sections(&result, 1, &grid, &detail).is_empty(),
+            !crate::report::detail::sections(&result, 1, &grid, &detail, None).is_empty(),
             "the row with a body does"
         );
     }
@@ -15180,6 +15214,138 @@ mod results_render_tests {
             1,
             "an empty panel never asks for zero columns"
         );
+    }
+
+    #[test]
+    fn wide_detail_tables_scroll_without_overlapping_images() {
+        use super::{DETAIL_MIN_SECTION_W, detail_layout_columns, detail_section};
+        use crate::gui::app::GuiApp;
+        use crate::report::detail::DetailSection;
+        use crate::report::jsondiff::FieldDiff;
+        use crate::report::model::ImageData;
+
+        let app = GuiApp::for_test(crate::session::Session::default());
+        let image = ImageData {
+            bytes: include_bytes!("../../assets/paperboy_logo.png").to_vec(),
+            mime: "image/png".into(),
+            natural: (1024, 1024),
+        };
+        let value = format!("long-value-{}", "abcdefghij".repeat(200));
+        let fields = vec![FieldDiff {
+            path: "response.body".into(),
+            baseline: Some(value.clone()),
+            candidate: Some("changed".into()),
+        }];
+        let sections = [
+            DetailSection::Comparison {
+                baseline: "baseline".into(),
+                comparison: "comparison".into(),
+                fields: fields.clone(),
+            },
+            DetailSection::Diff {
+                header: "Body",
+                fields,
+            },
+        ];
+        for section in sections {
+            for width in [900.0, 320.0] {
+                let ctx = egui::Context::default();
+                let mut textures = std::collections::HashMap::new();
+                let mut pane = egui::Rect::NOTHING;
+                let mut picture = egui::Rect::NOTHING;
+                let mut draw = |events| {
+                    ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 1000.0),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                let n = detail_layout_columns(
+                                    ui.available_width(),
+                                    DETAIL_MIN_SECTION_W,
+                                    2,
+                                );
+                                ui.columns(n, |cols| {
+                                    pane = cols[0].max_rect();
+                                    detail_section(
+                                        &app.theme,
+                                        &mut cols[0],
+                                        &app,
+                                        0,
+                                        section.clone(),
+                                        &mut textures,
+                                    );
+                                    let ui = &mut cols[1 % n];
+                                    picture = ui
+                                        .scope(|ui| {
+                                            detail_section(
+                                                &app.theme,
+                                                ui,
+                                                &app,
+                                                0,
+                                                DetailSection::Image {
+                                                    header: "Image",
+                                                    image: &image,
+                                                    value: "image.png".into(),
+                                                },
+                                                &mut textures,
+                                            );
+                                        })
+                                        .response
+                                        .rect;
+                                });
+                                assert!(
+                                    ui.min_rect().right() <= width + 1.0,
+                                    "wide detail content must not expand the panel"
+                                );
+                            });
+                        },
+                    )
+                };
+                let locate = |out: &egui::FullOutput| {
+                    out.shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == value => {
+                                Some((t.visual_bounding_rect(), s.clip_rect))
+                            }
+                            _ => None,
+                        })
+                        .expect("the full value is rendered, not truncated")
+                };
+                // Grids settle their column widths across frames.
+                for _ in 0..3 {
+                    draw(Vec::new());
+                }
+                let (before, clip) = locate(&draw(Vec::new()));
+                assert!(before.width() > clip.width());
+                let events = vec![
+                    egui::Event::PointerMoved(egui::pos2(clip.center().x, before.center().y)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(-200.0, 0.0),
+                        modifiers: egui::Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                    },
+                ];
+                draw(events);
+                let mut after = before;
+                for _ in 0..5 {
+                    (after, _) = locate(&draw(Vec::new()));
+                }
+                assert!(after.left() < before.left(), "the value scrolls sideways");
+                assert!(clip.right() <= pane.right() + 1.0);
+                assert!(
+                    !before.intersect(clip).intersects(picture),
+                    "the table's painting is clipped away from the image: width={width}, clip={clip:?}, picture={picture:?}"
+                );
+            }
+        }
     }
 
     /// The source editor asks its layouter for a job on every frame, so the job
@@ -15521,6 +15687,7 @@ mod results_render_tests {
                 None,
                 None,
                 &[],
+                None,
                 &mut none,
                 None,
                 None,
@@ -15660,6 +15827,7 @@ mod results_render_tests {
                 None,
                 None,
                 &[],
+                None,
                 &mut none,
                 Some(&mut overrides),
                 None,
@@ -15758,6 +15926,7 @@ mod results_render_tests {
                     None,
                     None,
                     &[],
+                    None,
                     &mut none,
                     None,
                     Some(sort),
@@ -15883,6 +16052,7 @@ mod results_render_tests {
                         Some(&[state]),
                         None,
                         &[&body],
+                        None,
                         &mut none,
                         None,
                         None,
@@ -16089,16 +16259,15 @@ mod dry_run_view_tests {
     }
 
     /// The Dry run button lives on the toolbar, which is above every view, but
-    /// the preview is drawn by the Results view. Pressing it from Blocks (where
-    /// you build the report, and so where you press it from) has to take you to
+    /// the preview is drawn by the Results view. Pressing it from Source has to take you to
     /// the preview — otherwise the button looks dead.
     #[test]
     fn a_dry_run_switches_to_the_view_that_actually_shows_it() {
         let report = crate::report::Report::scratch("r");
         let mut ed = ReportEditor::new(ReportOrigin::Session(0), report);
         assert!(
-            ed.view == EditorView::Blocks,
-            "an editor opens on the Blocks view"
+            ed.view == EditorView::Source,
+            "an editor opens on the Source view"
         );
 
         ed.show_preview(Box::new(crate::report::dry_run::DryRunReport::from_result(
@@ -16149,7 +16318,7 @@ mod detail_verdict_tests {
         result.truths.insert((0, "Raw".into()), "Low Risk".into());
         let columns = vec![column];
         let (grid, detail) = crate::report::detail::split_columns(&columns);
-        let section = crate::report::detail::sections(&result, 0, &grid, &detail)
+        let section = crate::report::detail::sections(&result, 0, &grid, &detail, None)
             .into_iter()
             .next()
             .expect("the detail column has a section");
@@ -16401,6 +16570,7 @@ mod toolbar_commit_tests {
     fn a_line_too_wide_for_the_pane_can_be_scrolled_sideways() {
         let long = "# collection: api\nREPORT REQUEST A AS AVeryLongAliasIndeed USING(multipart.document = \"{{FILE}}\", header.X-Correlation-Id = \"{{RUN}}\") SHOW(HttpStatus, Time, Asserts, Response)\n";
         let mut app = app_with_report(long);
+        app.report_editor.as_mut().unwrap().view = EditorView::Blocks;
         let ctx = egui::Context::default();
         // Two passes: the width is measured on one and read back on the next.
         for _ in 0..2 {
@@ -16426,6 +16596,7 @@ mod toolbar_commit_tests {
         let mut app = app_with_report(
             "# collection: api\nREPORT REQUEST A AS One\nREPORT REQUEST A AS Two\nREPORT REQUEST A AS Three\n",
         );
+        app.report_editor.as_mut().unwrap().view = EditorView::Blocks;
         let ctx = egui::Context::default();
 
         let out = ctx.run_ui(input(), |ui| super::ui(&mut app, ui));
@@ -16477,6 +16648,7 @@ mod toolbar_commit_tests {
     #[test]
     fn a_toolbar_press_keeps_what_was_being_typed() {
         let mut app = app_with_report("# collection: api\nREPORT REQUEST A AS Old\n");
+        app.report_editor.as_mut().unwrap().view = EditorView::Blocks;
         let ctx = egui::Context::default();
 
         // Frame 1: lay the editor out so the alias field has a position.
@@ -16706,7 +16878,7 @@ REPORT REQUEST x
     #[test]
     fn run_asks_the_questions_before_it_starts() {
         let (mut app, mut ed) = editor(TRAIL);
-        assert!(ed.view == EditorView::Blocks, "opens where it is built");
+        assert!(ed.view == EditorView::Source, "opens on the report code");
         assert!(ed.params_modal.is_none(), "and asks nothing unprompted");
 
         ed.start_run(&mut app);

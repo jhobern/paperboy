@@ -346,6 +346,8 @@ pub struct GuiApp {
     /// already collected are the whole point of having run it.
     pub report_runs:
         std::collections::HashMap<super::report_run::RunKey, super::report_run::ParkedRun>,
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) ready_badge_count: Option<usize>,
     /// Edited reports whose editor is no longer on screen, by file path.
     ///
     /// The editor is torn down and rebuilt from disk whenever the user clicks
@@ -478,6 +480,8 @@ impl GuiApp {
             show_reports: false,
             report_editor: None,
             report_runs: std::collections::HashMap::new(),
+            #[cfg(any(target_os = "macos", test))]
+            ready_badge_count: None,
             report_pending: std::collections::HashMap::new(),
             remote: super::remote::RemoteUi::default(),
             postman: super::postman::PostmanUi::default(),
@@ -521,6 +525,7 @@ impl GuiApp {
             show_reports: false,
             report_editor: None,
             report_runs: std::collections::HashMap::new(),
+            ready_badge_count: None,
             report_pending: std::collections::HashMap::new(),
             remote: super::remote::RemoteUi::default(),
             postman: super::postman::PostmanUi::default(),
@@ -640,6 +645,11 @@ impl GuiApp {
                 }
             }
         }
+    }
+
+    pub(super) fn show_request_view(&mut self) {
+        self.close_report_editor();
+        self.show_reports = false;
     }
 
     /// Close the report editor, keeping its run alive.
@@ -1470,12 +1480,14 @@ impl GuiApp {
             col.selected_entry = idx;
             col.list_cursor = idx;
             col.invalidate_request_json();
+            self.show_request_view();
             // Ask the next render to bring the row into view (see
             // `reveal_selected`); a jump to first/last, or a step in a long
             // collection, can land off-screen.
             self.reveal_selected = true;
         }
         if enter {
+            self.show_request_view();
             self.run_active();
         }
         if f2 {
@@ -1787,6 +1799,9 @@ impl GuiApp {
 impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
+        // Drawing polls completions and acknowledges visible results first.
+        #[cfg(target_os = "macos")]
+        self.sync_ready_badge(Self::set_dock_badge);
     }
 
     fn on_exit(&mut self) {
@@ -2710,6 +2725,28 @@ mod tests {
 
         press(&mut app, &ctx, Key::Home, Modifiers::NONE);
         assert_eq!(app.session.collections[0].selected_entry, 0);
+    }
+
+    #[test]
+    fn keyboard_request_selection_leaves_the_report_view() {
+        let mut session = Session::default();
+        session.collections[0].entries = vec![req("a"), req("b")];
+        let mut app = GuiApp::for_test(session);
+        app.open_report_editor(
+            ReportOrigin::Workspace,
+            crate::report::Report::scratch("report"),
+        );
+        app.show_reports = true;
+        app.focus = Focus::List;
+        press(
+            &mut app,
+            &egui::Context::default(),
+            Key::ArrowDown,
+            Modifiers::NONE,
+        );
+        assert_eq!(app.session.collections[0].selected_entry, 1);
+        assert!(app.report_editor.is_none());
+        assert!(!app.show_reports);
     }
 
     #[test]

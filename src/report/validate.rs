@@ -246,6 +246,13 @@ pub fn validate(flow: &ReportFlow, ctx: &Context) -> Vec<Diagnostic> {
             }
         }
     }
+    if let Some(spec) = flow.header.get("diff_fields")
+        && spec
+            .split(',')
+            .any(|field| matches!(field.trim(), "" | "?"))
+    {
+        diags.push(Diagnostic::error(s.diag_diff_fields_empty));
+    }
     // Ground truth: the `# labels:` vocabulary and the `TRUTH` clauses that use
     // it. None of these block a run — a report that scores nothing still runs
     // and still produces its table — but each one is a silent no-op otherwise,
@@ -2516,6 +2523,27 @@ fn step_request_name(node: &FlowNode) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::report::parser::parse_flow;
+
+    #[test]
+    fn diff_fields_round_trip_and_reject_empty_entries() {
+        let source = "# collection: api.hurl\n# diff_fields: Overall, Raw.checks, Raw.items[0]\nREPORT value\n";
+        let flow = parse_flow(source).unwrap();
+        assert_eq!(parse_flow(&flow.to_text()).unwrap(), flow);
+        assert!(
+            !validate(&flow, &Context::default())
+                .iter()
+                .any(|d| d.message == Strings::english().diag_diff_fields_empty)
+        );
+        for spec in ["", "?", ",", "Raw.checks,", "Raw.checks,,Overall"] {
+            let source = format!("# collection: api.hurl\n# diff_fields: {spec}\nREPORT value\n");
+            let diags = diags_for(&source, None, None);
+            assert!(
+                diags.iter().any(|d| d.severity == Severity::Error
+                    && d.message == Strings::english().diag_diff_fields_empty),
+                "{spec:?}: {diags:?}"
+            );
+        }
+    }
 
     /// Validate a flow parsed from source under an optional collection/env
     /// context. Returns all diagnostics.

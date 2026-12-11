@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases before 0.1.2 predate this changelog and are not recorded here.
 
 
+## [0.10.2] - 2026-12-11
+
+### Added
+
+- Optional `# diff_fields:` selects fields or subtrees for report difference
+  displays and exported difference summaries. Omitting it shows all fields;
+  full responses, report results and scoring remain unchanged.
+- The macOS Dock icon shows the number of reports with unread results, including
+  background runs. Viewing results clears their count; the badge disappears
+  when no unread results remain.
+
+### Changed
+
+- GUI reports open in Source view by default rather than Blocks.
+
+### Fixed
+
+- Opening a collection or selecting a request switches away from report output
+  immediately, while preserving report results, edits and running work.
+- GUI report row details keep wide comparison and changed-field tables in
+  horizontal scroll panes, preventing long values from overlapping images
+  and neighboring sections.
+
 ## [0.10.1] - 2026-12-10
 
 ### Fixed

@@ -96,6 +96,7 @@ pub fn sections<'a>(
     r: usize,
     all_columns: &'a [OutputColumn],
     detail_columns: &[&'a OutputColumn],
+    diff_fields: Option<&str>,
 ) -> Vec<DetailSection<'a>> {
     let Some(row) = result.rows.get(r) else {
         return Vec::new();
@@ -103,7 +104,7 @@ pub fn sections<'a>(
     let mut out = Vec::new();
     // First, because it says why the row is a difference, which is usually the
     // reason a comparison row gets opened.
-    if let Some(cmp) = comparison_section(row) {
+    if let Some(cmp) = comparison_section(row, diff_fields) {
         out.push(cmp);
     }
     for c in all_columns {
@@ -129,9 +130,25 @@ pub fn sections<'a>(
         for c in detail_columns {
             let was = c.value(b, &result.no_match_marker);
             let now = c.value(row, &result.no_match_marker);
-            let Some(fields) = super::jsondiff::diff_texts(&was, &now) else {
+            let Some(mut fields) = super::jsondiff::diff_texts(&was, &now) else {
                 continue;
             };
+            fields.retain(|f| {
+                diff_fields.is_none()
+                    || c.sources.iter().any(|source| {
+                        // Result's comparison names omit the request alias.
+                        // Use the source name even when `columns:` renames it.
+                        let name = source.rsplit('.').next().unwrap_or(source);
+                        let path = if f.path.is_empty() {
+                            name.to_string()
+                        } else if f.path.starts_with('[') {
+                            format!("{name}{}", f.path)
+                        } else {
+                            format!("{name}.{}", f.path)
+                        };
+                        field_selected(diff_fields, &path)
+                    })
+            });
             if fields.iter().any(|f| f.differs()) {
                 out.push(DetailSection::Diff {
                     header: &c.header,
@@ -152,7 +169,10 @@ pub fn sections<'a>(
 /// parses it back into that shape instead of keeping the baseline row around.
 /// That works for every comparison, including one against a saved snapshot,
 /// and costs a finished result nothing extra to hold.
-pub fn comparison_section(row: &super::model::ReportRow) -> Option<DetailSection<'static>> {
+pub fn comparison_section(
+    row: &super::model::ReportRow,
+    diff_fields: Option<&str>,
+) -> Option<DetailSection<'static>> {
     use serde_json::Value;
     let cell = row.cells.get(super::compare::RESULT_COLUMN)?;
     let Value::Object(sides) = serde_json::from_str::<Value>(cell.trim()).ok()? else {
@@ -206,6 +226,7 @@ pub fn comparison_section(row: &super::model::ReportRow) -> Option<DetailSection
             candidate: c.map(text),
         });
     }
+    fields.retain(|f| field_selected(diff_fields, &f.path));
     if fields.is_empty() {
         return None;
     }
@@ -213,6 +234,20 @@ pub fn comparison_section(row: &super::model::ReportRow) -> Option<DetailSection
         baseline: base_key.trim_end_matches(" (baseline)").to_string(),
         comparison: cand_key.clone(),
         fields,
+    })
+}
+
+/// Display-only selection: a named field includes its nested object/array
+/// leaves, but never similarly named siblings (`body.id` is not `body.ids`).
+fn field_selected(spec: Option<&str>, path: &str) -> bool {
+    spec.is_none_or(|spec| {
+        spec.split(',').map(str::trim).any(|field| {
+            !field.is_empty()
+                && (path == field
+                    || path
+                        .strip_prefix(field)
+                        .is_some_and(|tail| tail.starts_with(['.', '['])))
+        })
     })
 }
 
@@ -249,6 +284,88 @@ pub fn pretty_json(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diff_fields_filter_both_tables_without_changing_results_or_full_text() {
+        let before = r#"{"checks":{"face":"pass"},"id":1,"ids":1,"items":[1,2],"only_base":true,"same":"ok"}"#;
+        let after = r#"{"checks":{"face":"fail"},"id":2,"ids":2,"items":[3,4],"only_candidate":true,"same":"ok"}"#;
+        let baseline = row(&[("request.Raw", before)]);
+        let mut candidate = row(&[("request.Raw", after)]);
+        let verdict = crate::report::compare::compute_result(
+            Some(&baseline),
+            &candidate,
+            &Default::default(),
+        );
+        candidate.cells.insert("Result".into(), verdict.clone());
+        let mut raw = col("Renamed response");
+        raw.sources = vec!["request.Raw".into()];
+        raw.detail = true;
+        let columns = [raw];
+        let detail = [&columns[0]];
+        let result = ReportResult {
+            rows: vec![candidate],
+            baseline_rows: [(0, baseline)].into(),
+            ..Default::default()
+        };
+        let filter = " Raw.checks, Raw.id, Raw.items[0], Raw.only_base ";
+        let got = sections(&result, 0, &columns, &detail, Some(filter));
+        let comparison = got
+            .iter()
+            .find_map(|s| match s {
+                DetailSection::Comparison { fields, .. } => Some(fields),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            comparison
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            ["Raw.checks.face", "Raw.id", "Raw.items[0]", "Raw.only_base"]
+        );
+        let diff = got
+            .iter()
+            .find_map(|s| match s {
+                DetailSection::Diff { fields, .. } => Some(fields),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            diff.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["checks.face", "id", "items[0]", "only_base"]
+        );
+        assert_eq!(
+            diff.last().unwrap().candidate,
+            None,
+            "selected missing fields remain visible"
+        );
+        let text = got
+            .iter()
+            .find_map(|s| match s {
+                DetailSection::Text { value, .. } => Some(value),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(text).unwrap(),
+            serde_json::from_str::<serde_json::Value>(after).unwrap(),
+        );
+        assert_eq!(result.rows[0].cells["Result"], verdict);
+        assert_ne!(verdict, crate::report::compare::MATCH);
+
+        for filter in ["Raw.same", "Raw.not_present"] {
+            let got = sections(&result, 0, &columns, &detail, Some(filter));
+            assert!(matches!(got.as_slice(), [DetailSection::Text { .. }]));
+        }
+        let all = sections(&result, 0, &columns, &detail, None);
+        assert!(
+            all.iter().any(|s| matches!(s,
+                DetailSection::Comparison { fields, .. }
+                    if fields.iter().any(|f| f.path == "Raw.only_candidate")
+            )),
+            "omitting the list keeps all differences"
+        );
+    }
+
     /// Every column being `DETAIL` would leave an empty grid, so the flag is
     /// ignored rather than obeyed off a cliff.
     #[test]
@@ -312,7 +429,7 @@ mod tests {
             ..Default::default()
         };
         let cols = [col("Name")];
-        let got = sections(&result, 0, &cols, &[]);
+        let got = sections(&result, 0, &cols, &[], None);
         let Some(DetailSection::Comparison {
             baseline,
             comparison,
@@ -348,7 +465,7 @@ mod tests {
             ])],
             ..Default::default()
         };
-        assert!(sections(&result, 0, &[col("Name")], &[]).is_empty());
+        assert!(sections(&result, 0, &[col("Name")], &[], None).is_empty());
     }
 
     /// A row with nothing worth drilling into gets no sections, so no renderer
@@ -361,7 +478,7 @@ mod tests {
             rows: vec![row(&[("Name", "a")])],
             ..Default::default()
         };
-        assert!(sections(&result, 0, &cols, &[]).is_empty());
+        assert!(sections(&result, 0, &cols, &[], None).is_empty());
     }
 
     /// A `DETAIL` column whose value is blank is not worth a heading -- the
@@ -375,7 +492,7 @@ mod tests {
             rows: vec![row(&[("Body", "   ")])],
             ..Default::default()
         };
-        assert!(sections(&result, 0, &cols, &detail).is_empty());
+        assert!(sections(&result, 0, &cols, &detail, None).is_empty());
     }
 
     /// The panel leads with pictures, then the detail text: the picture is what
@@ -397,7 +514,7 @@ mod tests {
                 natural: (1, 1),
             },
         );
-        let got = sections(&result, 0, &cols, &detail);
+        let got = sections(&result, 0, &cols, &detail, None);
         assert!(
             matches!(got[0], DetailSection::Image { header, .. } if header == "Frame"),
             "picture first: {got:?}"
@@ -432,7 +549,7 @@ mod tests {
             .truths
             .insert((0, "Body".into()), "Low Risk".to_string());
         let (_, detail) = split_columns(&cols);
-        let got = sections(&result, 0, &cols, &detail);
+        let got = sections(&result, 0, &cols, &detail, None);
         let DetailSection::Text { verdict, .. } = &got[0] else {
             panic!("expected the detail text, got {got:?}");
         };
@@ -470,7 +587,7 @@ mod tests {
             .verdicts
             .insert((0, "Body".into()), Verdict::Untested);
         let (_, detail) = split_columns(&cols);
-        let got = sections(&result, 0, &cols, &detail);
+        let got = sections(&result, 0, &cols, &detail, None);
         assert!(
             matches!(&got[0], DetailSection::Text { verdict: None, .. }),
             "an untested cell says nothing: {got:?}"
@@ -496,7 +613,7 @@ mod tests {
             },
         );
         // No DETAIL columns at all, and the picture is still offered.
-        assert_eq!(sections(&result, 0, &cols, &[]).len(), 1);
+        assert_eq!(sections(&result, 0, &cols, &[], None).len(), 1);
     }
 
     /// A diff of two identical bodies says nothing, so it is not a section --
@@ -513,7 +630,7 @@ mod tests {
         result
             .baseline_rows
             .insert(0, row(&[("Body", "{\"a\":1}")]));
-        let got = sections(&result, 0, &cols, &detail);
+        let got = sections(&result, 0, &cols, &detail, None);
         assert!(
             got.iter().all(|s| !matches!(s, DetailSection::Diff { .. })),
             "identical bodies differ in nothing: {got:?}"
@@ -522,7 +639,7 @@ mod tests {
         result
             .baseline_rows
             .insert(0, row(&[("Body", "{\"a\":2}")]));
-        let got = sections(&result, 0, &cols, &detail);
+        let got = sections(&result, 0, &cols, &detail, None);
         assert!(
             got.iter().any(|s| matches!(s, DetailSection::Diff { .. })),
             "but a changed one does: {got:?}"
